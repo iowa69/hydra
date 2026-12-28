@@ -146,14 +146,19 @@ def test_a_missing_part_at_the_end_of_the_list_is_in_view(app, store):
     store.rows = [row(f"db{n}", f"Database {n}") for n in range(21)] + [saureus()]
     dialog = app.show_databases()
     until(app, lambda: dialog.tree.yview()[1] == 1.0)
-    dialog.fill(store.rows[:-1])
+    dialog.tree.yview_moveto(0)
     until(app, lambda: dialog.tree.yview()[0] == 0.0)
     dialog.fill(store.rows)                             # with the window open
     until(app, lambda: dialog.tree.yview()[1] == 1.0)
-    dialog.win.withdraw()
-    dialog.fill(store.rows)
-    dialog.close()                                      # before it could scroll
-    time.sleep(0.1)
+    # Windows gives the window its new size, for the text below the list, only later.
+    dialog.win.geometry("900x900")
+    until(app, lambda: dialog.win.winfo_height() == 900)
+    until(app, lambda: dialog.tree.yview()[1] == 1.0)
+    dialog.win.geometry("900x560")
+    until(app, lambda: dialog.win.winfo_height() == 560)
+    until(app, lambda: dialog.tree.yview()[1] == 1.0, 3)
+    dialog.win.geometry("900x900")
+    dialog.close()                                      # closed before it could scroll
     app.root.update()
 
 

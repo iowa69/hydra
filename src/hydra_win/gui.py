@@ -1281,6 +1281,9 @@ class DatabasesDialog:
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y", padx=(0, 1), pady=1)
         self.tree.pack(fill="both", expand=True, padx=1, pady=1)
+        self.missing_lines: list[str] = []
+        # Windows sizes the window after it was filled: the list may then show fewer lines.
+        self.tree.bind("<Configure>", lambda _e: app.root.after_idle(self._show_missing))
         self.detail = tk.Label(body, text="", font=f["small"], bg=C["card"], fg=C["text"],
                                justify="left", wraplength=int(760 * s))
         self.detail.pack(anchor="w", pady=(int(8 * s), 0))
@@ -1325,10 +1328,6 @@ class DatabasesDialog:
         """Scroll to the missing ones: at the end of the list they are out of sight."""
         if not self.win.winfo_exists():
             return
-        if not self.tree.winfo_viewable():  # it does not know its own height yet
-            self.app.root.after(50, self._show_missing)
-            return
-        self.tree.update_idletasks()
         for iid in self.missing_lines[-1:] + self.missing_lines[:1]:  # the first matters most
             self.tree.see(iid)
 
