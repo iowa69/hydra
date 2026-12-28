@@ -33,8 +33,13 @@ def _source_store(root):
     store = DatabaseStore(root)
     (root / "mlst" / "pubmlst" / "klebsiella").mkdir(parents=True)
     (root / "mlst" / "pubmlst" / "klebsiella" / "gapA.tfa").write_text(">gapA_1\nACGT\n")
+    (root / "mlst" / "blast").mkdir()
     (root / "nucl" / "card").mkdir(parents=True)
-    (root / "nucl" / "card" / "sequences").write_text(">card~~~x\nACGT\n")
+    (root / "nucl" / "card" / "meta.tsv").write_text("seqid\tgene\ncard_000000\tx\n")
+    for fasta in ("mlst/blast/mlst.fna", "nucl/card/sequences.fna"):
+        (root / fasta).write_text(">x\nACGT\n")
+        for index in ("nhr", "nin", "nsq"):
+            (root / f"{fasta}.{index}").write_text("index")
     store.record("pubmlst", kind="mlst", path="mlst", version="2026-11-01", schemes=1)
     store.record("card", kind="nucl", path="nucl/card", version="4.0.1", sequences=1)
     return store
