@@ -20,10 +20,12 @@ One release for every platform: the Windows application and the `hydra` command 
 - Protein databases installed by an older version kept lengths that were slightly too long, so a complete gene could read as partial. HYDRA-Win's repair looked in the wrong folder; the `hydra` command now tells you to run `hydra db update protein`.
 - Heatmaps in the HTML report were not clustered.
 
-**Known issues in the Windows workbooks, to be fixed in 1.5.1**
+**Known issues in the Windows application, to be fixed in 1.5.1**
 
 - With search cut-offs below the automatic ones (a preset such as *abricate 80% / 80%*, or your own), plasmid replicons found below 95% identity or 60% coverage are not counted, so the Summary can say none. They are listed on the genome's `Plasmids` and `All_hits` sheets with the reason. Automatic settings are not affected.
 - When one run mixes meningococcus with group B streptococcus or *H. influenzae*, `Cumulative_results.xlsx` shows some meningococcal typing under the other organism's column. Each genome's own workbook is right.
+- On a drive without Windows short names (many USB sticks and some data drives), a space in a genome's file name or folder makes *S. aureus*, *H. influenzae* and *N. meningitidis* typing fail. Use names without spaces there.
+- If you set cut-offs for a single database or lower the counted-gene identity, the workbook's `Thresholds` row does not show it. The row `Cut-offs of single databases` is right, and results are not affected.
 
 **On first launch** HYDRA-Win downloads the four databases it may not ship: CARD, the Ridom *spa* database, hicap's capsule database and ShigEiFinder. Everything else works with no network. If a PC cannot reach them, copy them from another PC (**Databases… → Import from folder…**).
 
