@@ -347,6 +347,7 @@ def test_a_complete_home_that_is_read_only_is_used(app, read_only):
     runtime.prepare()
     read_only(home / ".seeding.lock", 0o444)     # another account's, under ProgramData
     assert start_again().db_root == home
+    (home / ".seeding.lock").chmod(0o644)        # Windows deletes no read-only file
     (home / ".seeding.lock").unlink()
     read_only(home, 0o555)
     assert start_again().db_root == home
