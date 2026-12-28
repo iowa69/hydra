@@ -153,13 +153,13 @@ def test_a_missing_part_at_the_end_of_the_list_is_in_view(app, store):
     dialog.fill(store.rows)                             # with the window open
     until(app, lambda: dialog.tree.yview()[1] == 1.0)
     # Windows gives the window its new size, for the text below the list, only later.
-    dialog.win.geometry("900x900")
-    until(app, lambda: dialog.win.winfo_height() == 900)
+    dialog.win.geometry("900x700")
+    until(app, lambda: dialog.win.winfo_height() == 700)
     until(app, lambda: dialog.tree.yview()[1] == 1.0)
     dialog.win.geometry("900x560")
     until(app, lambda: dialog.win.winfo_height() == 560)
     until(app, lambda: dialog.tree.yview()[1] == 1.0, 3)
-    dialog.win.geometry("900x900")
+    dialog.win.geometry("900x700")
     dialog.close()                                      # closed before it could scroll
     app.root.update()
 

@@ -23,10 +23,18 @@ def test_every_file_that_states_a_version_states_the_same_one():
 
 def test_the_download_links_name_this_version():
     version = hydra_amr.__version__
+    # Python's tools write 1.5.0beta as 1.5.0b0 in the names of the files they build.
+    in_files = re.sub(r"beta(\d*)$", lambda found: "b" + (found[1] or "0"), version)
     for name in ("README.md", "packaging/RELEASE_NOTES.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        named = set(re.findall(r"hydra_amr-(\d+\.\d+\.\d+)", text))
-        assert named == {version}, f"{name} names {sorted(named)}"
+        named = set(re.findall(r"hydra_amr-(\d+\.\d+\.\d+[a-z0-9]*)", text))
+        assert named == {in_files}, f"{name} names {sorted(named)}"
+    for name in ("README.md", "docs/windows.md", "packaging/RELEASE_NOTES.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        tags = set(re.findall(r"hydra/(?:releases/download|blob)/v([^/]+)/", text))
+        assert tags <= {version}, f"{name} links to {sorted(tags)}"
+        # GitHub's "latest" is never a beta.
+        assert "beta" not in version or "releases/latest" not in text, name
 
 
 def test_nothing_sends_users_to_the_repository_that_was_merged_in():
