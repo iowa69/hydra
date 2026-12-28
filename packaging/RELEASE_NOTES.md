@@ -19,6 +19,20 @@ One release for every platform: the Windows application and the `hydra` command 
 - About 120 VFDB genes were reported by record number (`VFG037231`) instead of by name (*basI*). Virulence hits now also carry their factor and category.
 - Protein databases installed by an older version kept lengths that were slightly too long, so a complete gene could read as partial. HYDRA-Win's repair looked in the wrong folder; the `hydra` command now tells you to run `hydra db update protein`.
 - Heatmaps in the HTML report were not clustered.
+- If a file disappeared before a run, one genome's results could appear on another genome's row.
+- A different assembly with the same file name replaced an earlier report without a word. It now gets its own name (`contigs_2`). Reports made before 1.5.0 do not say which file they came from, so the first re-run into an old results folder also writes `_2`.
+- A genome's workbook left open in Excel made its finished analysis count as failed. It now goes into `Cumulative_results.xlsx`, and the window says which workbook was not saved.
+- An interrupted first start left incomplete databases that were never repaired, and genomes could then get a false "novel ST". The copy now finishes at the next start. After an upgrade, the new version's databases replace older ones; CARD and the other databases downloaded on your PC are kept.
+- The Databases window called a database complete when part of it was missing, such as *spa*. It now names the missing part, and **Retry** is available for it. Genomes can be added while databases download, and importing waits until a download or an analysis has finished.
+- After one failed download, **Retry** did not contact the server again until the app was restarted. Downloads also survive a short outage, a file cut short is no longer taken as complete, and the reason for a failure is shown in full.
+- **Remove selected** no longer selects other genomes, quitting stops the search and cleans up, and one unreadable file no longer hides the rest of a folder.
+
+**Known issues in the Windows application, to be fixed in 1.5.1**
+
+- With search cut-offs below the automatic ones (a preset such as *abricate 80% / 80%*, or your own), plasmid replicons found below 95% identity or 60% coverage are not counted, so the Summary can say none. They are listed on the genome's `Plasmids` and `All_hits` sheets with the reason. Automatic settings are not affected.
+- When one run mixes meningococcus with group B streptococcus or *H. influenzae*, `Cumulative_results.xlsx` shows some meningococcal typing under the other organism's column. Each genome's own workbook is right.
+- On a drive without Windows short names (many USB sticks and some data drives), a space in a genome's file name or folder makes *S. aureus*, *H. influenzae* and *N. meningitidis* typing fail. Use names without spaces there.
+- If you set cut-offs for a single database or lower the counted-gene identity, the workbook's `Thresholds` row does not show it. The row `Cut-offs of single databases` is right, and results are not affected.
 
 **On first launch** HYDRA-Win downloads the four databases it may not ship: CARD, the Ridom *spa* database, hicap's capsule database and ShigEiFinder. Everything else works with no network. If a PC cannot reach them, copy them from another PC (**Databases… → Import from folder…**).
 

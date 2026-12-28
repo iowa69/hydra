@@ -51,6 +51,7 @@ To run from source (Linux, macOS or Windows), with BLAST+ on `PATH`:
 
 ```
 pip install -r packaging/requirements.txt
+export PYTHONPATH=src           # PowerShell: $env:PYTHONPATH = "src"
 python -m hydra_win             # window
 python -m hydra_win --cli ...   # headless
 python -m pytest -q

@@ -73,6 +73,11 @@ row says *Failed*, the log says why, and the other genomes carry on.
 **Open results folder**. Each genome has its own folder:
 `<results folder>\<sample>\<sample>.xlsx`.
 
+A report is only replaced by a new run of the same file. If the results folder already holds
+another file's report under that name, the new one is written as `<sample>_2`. To tell them
+apart, each folder has a `source.txt` with the full path of the assembly; leave it out if you
+share the folder and the path is private.
+
 ## Read your results correctly
 
 Start with the **Summary** sheet. It has everything that matters for one genome, in
@@ -247,8 +252,8 @@ This runs exactly what the window runs.
 | `--import-db FOLDER` | Install the first-launch databases from a folder copied from another PC, then exit |
 | `--version` | Print the version |
 
-FASTQ files are skipped with one warning. The exit code is non-zero if any genome
-failed.
+FASTQ files are skipped with one warning. The exit code is non-zero if a genome
+failed, an input was missing or could not be read, or a workbook could not be saved.
 
 ## More detail
 

@@ -6,6 +6,7 @@ arguments; neither has any analysis logic of its own.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -57,14 +58,19 @@ def _strip(name: str, suffixes: Sequence[str]) -> str:
     return name
 
 
+#: How macOS names the companion file it writes beside every real one on USB
+#: sticks, network shares and in zip archives.
+_MAC_COMPANION = "._"
+
+
 def is_fasta_name(path: Path | str) -> bool:
     name = _strip(Path(path).name.lower(), COMPRESSED)
-    return name.endswith(FASTA_SUFFIXES)
+    return name.endswith(FASTA_SUFFIXES) and not name.startswith(_MAC_COMPANION)
 
 
 def is_fastq_name(path: Path | str) -> bool:
     name = _strip(Path(path).name.lower(), READ_COMPRESSED)
-    return name.endswith(FASTQ_SUFFIXES)
+    return name.endswith(FASTQ_SUFFIXES) and not name.startswith(_MAC_COMPANION)
 
 
 @dataclass
@@ -78,6 +84,9 @@ class Intake:
     #: inside a dropped folder are ignored without comment.
     other: list[Path] = field(default_factory=list)
     missing: list[Path] = field(default_factory=list)
+    #: Named like a sequence file, or named explicitly, but the system will not
+    #: say what it is: no permission, or a link Windows cannot follow.
+    unreadable: list[Path] = field(default_factory=list)
 
     def rejection_message(self) -> str:
         """One sentence (or two) about what was not added, or ''."""
@@ -95,6 +104,13 @@ class Intake:
         n = len(self.missing)
         if n:
             parts.append(f"{n} path{'s' if n != 1 else ''} could not be found.")
+        n = len(self.unreadable)
+        if n:
+            them = "them" if n != 1 else "it"
+            parts.append(f"{n} file{'s' if n != 1 else ''} could not be read "
+                         f"({', '.join(p.name for p in self.unreadable[:3])}"
+                         f"{', ...' if n > 3 else ''}). Check that you can open {them}, "
+                         f"then add {them} again.")
         return " ".join(parts)
 
 
@@ -111,15 +127,31 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
 
     for raw in paths:
         path = Path(raw)
-        if path.is_dir():
-            for child in sorted(path.rglob("*")):
-                if not child.is_file():
-                    continue
+        try:
+            is_dir, is_file = path.is_dir(), path.is_file()
+        except OSError:
+            intake.unreadable.append(path)
+            continue
+        if is_dir:
+            children = []
+            try:
+                for child in path.rglob("*"):
+                    children.append(child)
+            except OSError as exc:  # Python before 3.12, on a subfolder it cannot list
+                intake.unreadable.append(Path(exc.filename or path))
+            for child in sorted(children):
                 if is_fasta_name(child):
-                    add(intake.assemblies, child)
+                    bucket = intake.assemblies
                 elif is_fastq_name(child):
-                    add(intake.fastq, child)
-        elif path.is_file():
+                    bucket = intake.fastq
+                else:
+                    continue
+                try:
+                    if child.is_file():
+                        add(bucket, child)
+                except OSError:  # one bad entry must not lose the rest of the folder
+                    intake.unreadable.append(child)
+        elif is_file:
             if is_fasta_name(path):
                 add(intake.assemblies, path)
             elif is_fastq_name(path):
@@ -132,7 +164,10 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
 
 
 def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
-    """Files and folders -> assembly files, logging whatever was left out."""
+    """Files and folders -> assembly files, logging whatever was left out.
+
+    A path that does not exist is not logged: analyse() reports it as a failed genome.
+    """
     intake = scan_inputs(paths)
     if intake.fastq:
         LOG.warning("not analysing %d FASTQ read file(s) (%s%s): %s analyses assemblies "
@@ -140,8 +175,8 @@ def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
                     ", ..." if len(intake.fastq) > 3 else "", APP_NAME)
     for path in intake.other:
         LOG.warning("skipping %s: not a FASTA assembly (.fasta/.fa/.fna/.fas[.gz])", path.name)
-    for path in intake.missing:
-        LOG.warning("skipping %s: no such file or folder", path)
+    for path in intake.unreadable:
+        LOG.warning("not analysing %s: it cannot be read", path)
     return intake.assemblies
 
 
@@ -166,7 +201,7 @@ def genome_name(path: Path | str) -> str:
         name = "genome"
     if name.upper().split(".")[0] in _RESERVED:
         name = f"_{name}"
-    return name[:100]
+    return name[:100].rstrip(" .")
 
 
 @dataclass(frozen=True)
@@ -183,13 +218,14 @@ class Genome:
         return self.name != self.base
 
 
-def plan_genomes(files: Sequence[Path | str]) -> list[Genome]:
+def plan_genomes(files: Sequence[Path | str], used: Iterable[str] = ()) -> list[Genome]:
     """Name every assembly; a name already taken gets ``_2``, ``_3`` ...
 
-    Names are compared case-insensitively because Windows folders are.
+    Names are compared case-insensitively because Windows folders are. *used* holds
+    more names that are taken, in lower case.
     """
     planned: list[Genome] = []
-    taken: set[str] = set(_TAKEN_BY_RUN)
+    taken: set[str] = {*_TAKEN_BY_RUN, *used}
     for path in files:
         base = genome_name(path)
         name = base
@@ -204,6 +240,24 @@ def plan_genomes(files: Sequence[Path | str]) -> list[Genome]:
 
 def name_genomes(files: Sequence[Path]) -> dict[str, Path]:
     return {g.name: g.path for g in plan_genomes(files)}
+
+
+def plan_inputs(inputs: Iterable[Genome | Path | str]) -> list[Genome]:
+    """The genomes of a run. A Genome keeps its name; paths are named here.
+
+    A path that does not exist is planned in its place, so that no other file
+    takes its name, and fails when its turn comes.
+    """
+    inputs = list(inputs)
+    named = [item for item in inputs if isinstance(item, Genome)]
+    paths = [Path(item) for item in inputs if not isinstance(item, Genome)]
+    files = expand_inputs(paths)
+    files += [p for p in dict.fromkeys(paths) if not os.path.exists(p) and p not in files]
+    place = {path: i for i, path in reversed(list(enumerate(paths)))}
+    files.sort(key=lambda file: min((place[p] for p in (file, *file.parents) if p in place),
+                                    default=len(paths)))
+    used = {g.name.lower() for g in named}
+    return named + plan_genomes(files, used)
 
 
 # ----------------------------------------------------------------- settings
@@ -641,6 +695,9 @@ class GenomeEvent:
     result: SampleResult | None = None
     workbook: Path | None = None
     error: str | None = None
+    #: Why a genome that is "done" has no workbook, usually because the last
+    #: run's is open in Excel.
+    workbook_error: str = ""
 
 
 GenomeFn = Callable[[GenomeEvent], None]
@@ -660,9 +717,13 @@ class AnalysisResult:
     settings: Settings = field(default_factory=Settings)
     #: database -> what this run could not do without it (never a negative result).
     missing_analyses: dict[str, str] = field(default_factory=dict)
-    #: Why Cumulative_results.xlsx could not be written ("" when it was, or was
-    #: not asked for). The genomes' own workbooks are unaffected.
+    #: Why Cumulative_results.xlsx was not written ("" when it was, or was not
+    #: asked for): skipped when fewer than two genomes were analysed, otherwise it
+    #: could not be saved. The genomes' own workbooks are unaffected.
     cumulative_error: str = ""
+    #: genome -> why its workbook could not be saved. It was analysed, and it is in
+    #: the cumulative workbook.
+    workbook_errors: dict[str, str] = field(default_factory=dict)
 
 
 def ensure_databases(progress: ProgressFn | None = None, offline: bool = False) -> dict[str, str]:
@@ -761,7 +822,115 @@ def _run_info(store: DatabaseStore, used: Sequence[str], missing: Sequence[str],
     )
 
 
-def analyse(inputs: Sequence[Path | str], outdir: Path | str, *, cumulative: bool = False,
+#: Written beside each workbook: the full path of the assembly it is about.
+SOURCE_FILE = "source.txt"
+
+
+def _workbook_path(outdir: Path, name: str) -> Path:
+    return outdir / name / f"{name}.xlsx"
+
+
+def _report_source(outdir: Path, name: str) -> str | None:
+    """The assembly the report under *name* is about: None when there is no
+    report, "" when it is not recorded (reports made before 1.5.0)."""
+    if not os.path.exists(_workbook_path(outdir, name)):
+        return None
+    try:
+        return (outdir / name / SOURCE_FILE).read_text(
+            encoding="utf-8", errors="surrogateescape").rstrip("\n")
+    except OSError:
+        return ""
+
+
+def _record_source(path: Path, genome: Genome) -> None:
+    """Note what the workbook at *path* is about. Done before it is saved, so that no
+    report is ever left with another file's note."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.with_name(SOURCE_FILE).write_text(os.path.realpath(genome.path) + "\n",
+                                           encoding="utf-8", errors="surrogateescape")
+
+
+def _keep_reports(genomes: Sequence[Genome], outdir: Path) -> list[Genome]:
+    """*genomes*, renamed where *outdir* holds another file's report under the name.
+
+    Assemblers call every result contigs.fasta, so the next patient's report
+    would replace the last one's. The report of the same file is replaced.
+    """
+    def available(name: str, genome: Genome) -> bool:
+        source = _report_source(outdir, name)
+        return source is None or (source != "" and os.path.normcase(source)
+                                  == os.path.normcase(os.path.realpath(genome.path)))
+
+    keep = [available(g.name, g) for g in genomes]
+    taken = {*_TAKEN_BY_RUN, *(g.name.lower() for g, ok in zip(genomes, keep) if ok)}
+    out = []
+    for genome, ok in zip(genomes, keep):
+        if not ok:
+            name, n = genome.base, 2
+            while name.lower() in taken or not available(name, genome):
+                name = f"{genome.base}_{n}"
+                n += 1
+            taken.add(name.lower())
+            LOG.warning("%s: the results folder already holds a report called %s for %s; this "
+                        "one is written as %s", genome.path, genome.name,
+                        _report_source(outdir, genome.name) or "an unknown file", name)
+            genome = replace(genome, name=name)
+        out.append(genome)
+    return out
+
+
+def _partial(path: Path) -> Path:
+    return path.with_name(path.name + ".part")
+
+
+def _save(path: Path, write, content, info: excel.RunInfo, **options) -> None:
+    """Save a workbook under a temporary name, then put it in place: a full disk or a
+    lost network share must not destroy the workbook that is there."""
+    partial = _partial(path)
+    try:
+        write(content, partial, info, **options)
+        os.replace(partial, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            partial.unlink()
+        raise
+
+
+def _not_saved(path: Path, exc: OSError) -> str:
+    text = f"{path.name} was NOT updated ({exc.strerror or exc})"
+    if isinstance(exc, PermissionError):
+        text += ". If it is open in Excel, close it and run again"
+    return text
+
+
+def _check_length(path: Path) -> None:
+    """Raise if the system refuses a path this long: before the analysis, not after it."""
+    length = len(os.path.abspath(path))
+    if length < 240:  # Windows' limits are 248 for a folder and 260 for a file
+        return
+    probe = _partial(path)
+    try:
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        probe.touch()
+        probe.unlink()
+    except PermissionError:
+        return  # not about the length; saving reports it
+    except OSError:
+        raise HydraError(f"the path of its report is too long ({length} characters). Choose a "
+                         "results folder with a shorter path, or give the file a shorter "
+                         "name") from None
+
+
+def _clear_old_runs(work_root: Path) -> None:
+    """Remove the scratch folders of runs that never ended, such as when the window
+    was closed. Only after a day without a change: another window may be running."""
+    for folder in work_root.glob("run-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - folder.stat().st_mtime > 86400:
+                shutil.rmtree(folder, ignore_errors=True)
+
+
+def analyse(inputs: Sequence[Genome | Path | str], outdir: Path | str, *, cumulative: bool = False,
             threads: int | None = None, offline: bool = False,
             progress: ProgressFn | None = None, keep_temp: bool = False,
             settings: Settings | None = None, on_genome: GenomeFn | None = None) -> AnalysisResult:
@@ -788,6 +957,13 @@ def analyse(inputs: Sequence[Path | str], outdir: Path | str, *, cumulative: boo
     try:
         return _analyse(rt, inputs, outdir, cumulative, settings, offline, progress, keep_temp,
                         log_path, on_genome)
+    except Exception as exc:
+        # The caller logs this too, but only after this file is closed. Written
+        # to the file alone, so the console and the window show it once.
+        trace = None if isinstance(exc, HydraError) else (type(exc), exc, exc.__traceback__)
+        file_handler.handle(LOG.makeRecord(LOG.name, logging.ERROR, __file__, 0,
+                                           "analysis failed: %s", (exc,), trace))
+        raise
     finally:
         LOG.removeHandler(file_handler)
         file_handler.close()
@@ -804,17 +980,17 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
             on_genome(event)
 
     LOG.info("%s %s", APP_NAME, __version__)
-    files = expand_inputs(inputs)
-    if not files:
+    genomes = plan_inputs(inputs)
+    if not genomes:
         raise HydraError("no FASTA assemblies found among the inputs "
                          "(.fasta, .fa, .fna, .fas, optionally .gz)")
-    genomes = plan_genomes(files)
     LOG.info("%d assembl%s: %s", len(genomes), "y" if len(genomes) == 1 else "ies",
              ", ".join(g.name for g in genomes))
     for g in genomes:
         if g.renamed:
             LOG.warning("%s: another assembly is already called %s; this one is written as %s",
                         g.path.name, g.base, g.name)
+    genomes = _keep_reports(genomes, outdir)
 
     failures = ensure_databases(progress=lambda f, m: report(None, m), offline=offline)
     store = DatabaseStore(rt.db_root)
@@ -851,7 +1027,9 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     info = _run_info(store, used, missing, config, settings)
     pipeline = Pipeline(config, store, options)
 
-    run_id = f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{threading.get_ident() % 10000}"
+    run_id = (f"{'kept' if keep_temp else 'run'}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-"
+              f"{threading.get_ident() % 10000}")
+    _clear_old_runs(rt.work_root)
     workdir = rt.work_root / run_id
     nucl = [n for n in used if n != "protein"]
     total = len(genomes)
@@ -859,6 +1037,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     span = (0.98 - 0.02 - tail) / total
     results: list[SampleResult] = []
     workbooks: dict[str, Path] = {}
+    workbook_errors: dict[str, str] = {}
     failed: dict[str, str] = {}
     try:
         for index, genome in enumerate(genomes):
@@ -874,13 +1053,23 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
             tracker = _BlastProgress(expected=len(nucl) + 6, progress=step, start=start,
                                      stop=start + 0.92 * span)
             winsafe.add_listener(tracker)
+            path = _workbook_path(outdir, genome.name)
+            workbook_error = ""
             try:
+                if not genome.path.exists():
+                    raise HydraError(f"cannot find {genome.path}")
+                _check_length(path)
                 [result] = pipeline.run({genome.name: genome.path}, {}, workdir / f"g{index}")
                 result.hydra_win_bar = settings.bar()
                 excel.score_counted_genes(result, esbl_alleles(store.root))
                 step(start + 0.95 * span, f"writing {genome.name}.xlsx")
-                path = outdir / genome.name / f"{genome.name}.xlsx"
-                excel.write_genome_workbook(result, path, info, databases=databases.SCREEN)
+                try:
+                    _record_source(path, genome)
+                    _save(path, excel.write_genome_workbook, result, info,
+                          databases=databases.SCREEN)
+                except OSError as exc:
+                    # The analysis is good: keep it for the cumulative workbook.
+                    workbook_error = _not_saved(path, exc)
             except Exception as exc:  # noqa: BLE001 - one bad genome must not stop the rest
                 LOG.error("%s failed: %s", genome.name, exc)
                 LOG.debug("traceback", exc_info=True)
@@ -892,9 +1081,13 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                 if not keep_temp:
                     shutil.rmtree(workdir / f"g{index}", ignore_errors=True)
             results.append(result)
-            workbooks[genome.name] = path
             primary = [h for h in result.hits if h.primary]
-            LOG.info("wrote %s", path)
+            if workbook_error:
+                workbook_errors[genome.name] = workbook_error
+                LOG.error("%s: %s", genome.name, workbook_error)
+            else:
+                workbooks[genome.name] = path
+                LOG.info("wrote %s", path)
             LOG.info("%s: %s, %s ST%s, %d primary calls", result.sample, result.species.name,
                      result.mlst.scheme, result.mlst.sequence_type, len(primary))
             LOG.info("%s: point mutations / disruptions: %s", result.sample,
@@ -902,29 +1095,35 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
             LOG.info("%s: organism typing: %s", result.sample,
                      excel.typing_headline(result) or "no organism module applies "
                      "to this species")
-            notify(GenomeEvent(genome, "done", fraction=1.0, result=result, workbook=path))
+            notify(GenomeEvent(genome, "done", fraction=1.0, result=result,
+                               workbook=workbooks.get(genome.name),
+                               workbook_error=workbook_error))
     finally:
         if not keep_temp:
             shutil.rmtree(workdir, ignore_errors=True)
 
     cumulative_path, cumulative_error = None, ""
     if cumulative:
+        target = outdir / "Cumulative_results.xlsx"
         if len(results) > 1:
             report(0.98 - tail / 2, "Writing Cumulative_results.xlsx")
             # Upstream orders samples by name; so does the comparison workbook.
             ordered = sorted(results, key=lambda r: r.sample)
-            target = outdir / "Cumulative_results.xlsx"
             try:
-                cumulative_path = excel.write_cumulative_workbook(ordered, target, info)
+                _save(target, excel.write_cumulative_workbook, ordered, info)
+                cumulative_path = target
                 LOG.info("wrote %s", cumulative_path)
             except OSError as exc:
                 # Most often the last run's file, still open in Excel. Every
                 # genome is analysed and written by now: do not lose the run.
-                cumulative_error = (f"{target.name} was NOT updated ({exc.strerror or exc}). If "
-                                    "it is open in Excel, close it and run again")
+                cumulative_error = _not_saved(target, exc)
                 LOG.error("%s", cumulative_error)
         else:
-            LOG.info("Cumulative_results needs more than one analysed genome; skipped")
+            cumulative_error = (f"{target.name} needs at least two analysed genomes, so this run "
+                                "has none")
+            if target.exists():
+                cumulative_error += ". The one in the folder is from an earlier run"
+            LOG.warning("%s", cumulative_error)
     if failed:
         LOG.warning("%d of %d genome(s) failed: %s", len(failed), total, ", ".join(failed))
     report(1.0, "Done" if not failed else f"Done, {len(failed)} of {total} failed")
@@ -932,4 +1131,4 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                           cumulative=cumulative_path, log_path=log_path, databases=used,
                           missing_databases=missing, genomes=genomes, failed=failed,
                           settings=settings, missing_analyses=dict(info.missing_analyses),
-                          cumulative_error=cumulative_error)
+                          cumulative_error=cumulative_error, workbook_errors=workbook_errors)

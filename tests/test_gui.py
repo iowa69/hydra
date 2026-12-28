@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
 
 from hydra_win import __version__, core
+
+# An X input method (ibus) can hang Tk on Linux; it is read when Tk starts.
+os.environ["XMODIFIERS"] = "@im=none"
 
 tk = pytest.importorskip("tkinter")
 

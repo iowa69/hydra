@@ -172,6 +172,10 @@ def download(url: str, dest: Path, attempts: int = 4) -> Path:
             request = urllib.request.Request(url, headers={"User-Agent": "hydra-win-ci"})
             with urllib.request.urlopen(request, timeout=300) as response, open(dest, "wb") as out:
                 shutil.copyfileobj(response, out)
+                expected = response.headers.get("Content-Length")
+            # A connection closed early ends the copy without an error.
+            if expected and dest.stat().st_size != int(expected):
+                raise OSError(f"got {dest.stat().st_size} of {expected} bytes")
             return dest
         except OSError as exc:
             log(f"download failed ({exc}); retry {attempt + 1}")
@@ -340,6 +344,11 @@ def check_pubmlst_bundle(db_root: Path) -> list[str]:
                         "Wellcome Open Res 2018;3:124"):
             if required not in text:
                 problems.append(f"pubmlst: PUBMLST.txt does not state {required!r}")
+        # The fetcher drops a scheme with a missing file and carries on.
+        count = re.search(r"(\d+) complete of (\d+) listed", text)
+        if not count or count[1] != count[2]:
+            problems.append("pubmlst: not every scheme is in the bundle "
+                            f"({count[0] if count else 'no count in PUBMLST.txt'})")
         if "Post-2024 data reachable? verified" not in text:
             problems.append("pubmlst: PUBMLST.txt does not record a successful "
                             "pre-2025 verification, so the snapshot cannot be "
@@ -657,10 +666,10 @@ def check_typing_sheet(genome: str, wb, expect: dict, wanted: dict) -> list[str]
                         f"the headline {expect['headline']!r}")
     summary = {r[0]: r[1] for r in wb["Summary"].iter_rows(values_only=True) if r[0]}
     if wanted:
-        shown = {str(v) for v in summary.values()}
-        for call in wanted.values():
-            if not any(call in text for text in shown):
-                problems.append(f"{genome}: Summary sheet never mentions {call!r}")
+        for scheme, call in wanted.items():
+            shown = str(summary.get(scheme, ""))
+            if shown != call and not shown.startswith(f"{call} (lineage "):
+                problems.append(f"{genome}: Summary row {scheme!r} reads {shown!r}, not {call!r}")
     log(f"{genome}: {len(organism_rows)} organism typing rows, "
         f"headline {headline.split(' - ', 1)[-1]!r}")
     return problems
@@ -692,6 +701,11 @@ def cmd_smoke(zip_path: Path, work: Path) -> None:
         print(json.dumps(status, indent=1))
         if not status.get("utf8_mode"):
             raise SystemExit("the packaged exe is not running in Python UTF-8 mode")
+        absent = [d["name"] for d in status["databases"] if not d["installed"]]
+        absent += [f"{r['name']}: {', '.join(r['missing'])}"
+                   for r in status["organism_typing"] if r["missing"]]
+        if absent:
+            raise SystemExit(f"not downloaded on first launch: {'; '.join(absent)}")
     if rc != 0:
         raise SystemExit(f"{APP} --cli exited with {rc}")
     problems = assert_outputs(out, genome_files(work / "genomes ö dir"))
