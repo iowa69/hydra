@@ -806,8 +806,8 @@ class AnalysisResult:
     workbook_errors: dict[str, str] = field(default_factory=dict)
 
 
-#: Seconds for which a run does not repeat a failed download of organism typing data:
-#: behind a firewall it takes minutes to fail. The start of the app and Retry download
+#: Seconds for which a run does not repeat a failed first-launch download: behind a
+#: firewall it takes minutes to fail. The start of the app and Retry download
 #: do not wait.
 RETRY_AFTER = 4 * 3600
 
@@ -827,7 +827,7 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
                      retry: bool = True) -> dict[str, str]:
     """Download whatever first-launch database is missing. Returns failures.
 
-    Without *retry*, organism typing data that failed lately is not tried again.
+    Without *retry*, a first-launch download that failed lately is not tried again.
     """
     netfetch.install()
     rt = runtime.prepare()
@@ -863,13 +863,16 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
         return {name: "offline" for name in skipped}
     failures: dict[str, str] = {}
     lately = {} if retry else _failed_lately(store)
-    for key in [k for k in organism_todo if f"typing-{k}" in lately]:
-        organism_todo.remove(key)
-        failure = lately[f"typing-{key}"]
-        failures[f"typing-{key}"] = str(failure.get("reason", ""))
-        LOG.warning("not downloading the %s typing data again: it failed at %s (%s). To try "
-                    "now, use Retry download under Databases…, or --fetch-db",
-                    databases.organisms.get(key).title, failure["when"], failure.get("reason"))
+    again = {name: name for name in todo if name not in databases.BUNDLED}
+    again |= {f"typing-{key}": f"the {databases.organisms.get(key).title} typing data"
+              for key in organism_todo}
+    for name in [name for name in again if name in lately]:
+        failures[name] = str(lately[name].get("reason", ""))
+        LOG.warning("not downloading %s again: it failed at %s (%s). To try now, use Retry "
+                    "download under Databases…, or --fetch-db", again[name],
+                    lately[name]["when"], failures[name])
+    todo = [name for name in todo if name not in failures]
+    organism_todo = [key for key in organism_todo if f"typing-{key}" not in failures]
     if todo:
         LOG.info("first launch: downloading %d database(s): %s",
                  len(todo), ", ".join(todo))

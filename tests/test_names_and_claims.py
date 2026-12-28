@@ -234,7 +234,8 @@ def test_the_temporary_file_is_closed_before_it_is_deleted(run, tmp_path, monkey
 
     def unlink(self, *args, **kwargs):
         if self.suffix == ".part":
-            still_open.append(opened[-1]() is not None)
+            handle = opened[-1]()  # alive but closed when a ResourceWarning refers to it
+            still_open.append(handle is not None and not handle.closed)
         return real(self, *args, **kwargs)
     monkeypatch.setattr(excel, "write_genome_workbook", full_disk)
     monkeypatch.setattr(Path, "unlink", unlink)
@@ -320,6 +321,24 @@ def test_a_record_that_says_no_time_does_not_stop_the_download(firewalled, recor
     path.write_text(record)
     core.ensure_databases(retry=False)
     assert firewalled.attempts == ["saureus"]
+
+
+def test_card_waits_too_but_a_database_of_the_zip_does_not(firewalled, monkeypatch):
+    asked = []
+
+    def install(store, names, progress=None):
+        asked.append(names)
+        for name in names:
+            databases.record_outcome(store, name, "the connection timed out")
+        return dict.fromkeys(names, "the connection timed out")
+
+    monkeypatch.setattr(databases, "missing", lambda _store: ["card", "ncbi"])
+    monkeypatch.setattr(databases, "adopt", lambda *args: [])
+    monkeypatch.setattr(databases, "organism_missing", lambda _store: [])
+    monkeypatch.setattr(databases, "install", install)
+    first = core.ensure_databases(retry=False)
+    assert core.ensure_databases(retry=False) == first and set(first) == {"card", "ncbi"}
+    assert asked == [["card", "ncbi"], ["ncbi"]]
 
 
 def test_only_a_run_waits_before_it_tries_again(run, tmp_path, monkeypatch):

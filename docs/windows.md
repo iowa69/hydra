@@ -182,7 +182,7 @@ download worked:
 2. On this PC, click **Databases…** → **Import from folder…** and choose that folder.
 
 Until then, analyses still run with everything else, MLST included, and every Summary
-lists what was not done. Organism typing data that could not be downloaded is tried again when
+lists what was not done. A download that failed is tried again when
 HYDRA-Win starts, when you click **Retry download**, and by a run after four hours. The log
 gives the reason each time.
 
