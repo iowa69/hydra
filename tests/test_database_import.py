@@ -6,13 +6,17 @@ No network and no BLAST: stores are laid out by hand as the importers leave them
 from __future__ import annotations
 
 import errno
+import os
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from hydra_amr.db import fetch, manager
 from hydra_amr.db.manager import DatabaseStore
 from hydra_amr.typing.organisms import _hinf_nmen_common, ecoli, hinfluenzae, saureus
 from hydra_amr.typing.organisms import registry as organisms
@@ -390,8 +394,8 @@ def test_a_completion_stamp_does_not_stop_an_incomplete_module(tmp_path, monkeyp
     seen = []
 
     def fetch(db_dir):
-        seen.append(stamp.exists())
-        add_typing(store, "nmeningitidis", ["capsule"])
+        seen.append((db_dir / "nmeningitidis" / stamp.name).exists())
+        add_typing(DatabaseStore(db_dir.parent), "nmeningitidis", ["capsule"])
 
     monkeypatch.setattr(netfetch, "install", lambda: None)
     monkeypatch.setattr(organisms.get("nmeningitidis").module, "fetch", fetch)
@@ -591,3 +595,288 @@ def test_a_store_that_is_not_from_the_zip_gets_no_notice(tmp_path):
     add_card(usb)
     assert databases.adopt(here, ["card"], [usb.root]) == ["card"]
     assert not (here.root / "DATABASES.txt").exists()
+
+
+# ------------------------------------------------- two copies of the program at once
+#: A copy of the program in which local functions stand in for the servers and for
+#: makeblastdb. It works on the database folder argv[1] and notes in the folder
+#: argv[2] what it downloads, what its window says and how it ended. argv[3] is what
+#: it does. It dies when it is about to index the file argv[4], or at its argv[4]-th
+#: rename.
+COPY = """
+import json, os, socket, sys, time
+from pathlib import Path
+from hydra_amr.db import fetch, manager
+from hydra_amr.typing.organisms import _hinf_nmen_common, ecoli, saureus
+from hydra_win import core, databases, netfetch
+root, notes, task, death = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+renames = 0
+
+def note(file, text):
+    with open(notes / file, "a") as handle:
+        handle.write(text + chr(10))
+
+def stage(name, work, progress=None):
+    note("downloads", name)
+    while not (notes / "go").exists():
+        time.sleep(0.05)
+    (work / "sequences").write_text("".join(f">card~~~g{n}~~~A~~~x\\nACGT\\n" for n in range(5)))
+    return work
+
+def get(url, dest):
+    note("downloads", url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    genes = "".join(f">{dest.stem}_{n}\\nATG{'GCT' * 30}TAA\\n" for n in range(3))
+    dest.write_text({".json": '{"C1": {}}', ".txt": "t001,26-30"}.get(dest.suffix, genes))
+
+def index(fasta, kind="nucl", force=False):
+    if fasta.name == death:
+        os._exit(9)
+    for suffix in ("nhr", "nin", "nsq"):
+        Path(f"{fasta}.{suffix}").write_text(str(fasta.read_text().count(">")))
+
+def dying(real):
+    def rename(*args, **kwargs):
+        global renames
+        renames += 1
+        if str(renames) == death:
+            os._exit(9)
+        return real(*args, **kwargs)
+    return rename
+
+def no_network(*args, **kwargs):
+    raise OSError("a test must not leave this PC")
+
+socket.getaddrinfo = netfetch._system_proxy = netfetch._via_windows = no_network
+netfetch.install = lambda: None
+fetch.stage, manager.makeblastdb = stage, index
+saureus._get = ecoli._download = _hinf_nmen_common.download = get
+saureus._makeblastdb = ecoli._makeblastdb = _hinf_nmen_common.makeblastdb = index
+saureus.MARKERS = ()
+os.replace, os.rename = dying(os.replace), dying(os.rename)
+store = manager.DatabaseStore(root)
+result = {
+    "start": lambda: core.ensure_databases(lambda f, text: note(f"said-{os.getpid()}", text)),
+    "replace": lambda: databases.install(store, ["card"], force=True),
+    "adopt": lambda: databases.adopt(store, ["card"], [notes / "old"]),
+    "cap": lambda: databases.install_organisms(store, ["hinfluenzae"]),
+}[task]()
+note(f"ended-{os.getpid()}", json.dumps(result))
+"""
+
+
+@pytest.fixture
+def start(tmp_path):
+    """start(task, death="") -> a copy of the program at work on tmp_path/db."""
+    notes, running = tmp_path / "notes", []
+    notes.mkdir()
+
+    def run(task, death=""):
+        env = dict(os.environ, PATH="", PYTHONPATH=str(Path(databases.__file__).parents[1]),
+                   HYDRA_WIN_DB=str(tmp_path / "db"), HYDRA_WIN_HOME=str(tmp_path / "home"))
+        running.append(subprocess.Popen(
+            [sys.executable, "-c", COPY, str(tmp_path / "db"), str(notes), task, death], env=env))
+        return running[-1]
+
+    yield run
+    for process in running:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+def noted(tmp_path: Path, file: str) -> list[str]:
+    path = tmp_path / "notes" / file
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def until(condition) -> None:
+    end = time.monotonic() + 60
+    while not condition():
+        assert time.monotonic() < end, "it did not happen"
+        time.sleep(0.05)
+
+
+def first_launch(root: Path) -> DatabaseStore:
+    """The folder of a zip that was just extracted: only the downloads are missing."""
+    store = shipped(root)
+    for name in databases.BUNDLED:
+        write(root / "x" / name / "data")
+        add(store, name, path=f"x/{name}")
+    return store
+
+
+def is_whole(root: Path) -> bool:
+    """Whether the index of the installed CARD is that of its sequences."""
+    fasta = root / "nucl" / "card" / "sequences.fna"
+    count = fasta.read_text().count(">")
+    return all(Path(f"{fasta}.{suffix}").read_text() == str(count)
+               for suffix in ("nhr", "nin", "nsq"))
+
+
+def test_a_second_copy_waits_and_finds_the_work_done(tmp_path, start):
+    first_launch(tmp_path / "db")
+    first = start("start")
+    until(lambda: noted(tmp_path, "downloads") == ["card"])
+    second = start("start")
+    until(lambda: databases.WAITING in noted(tmp_path, f"said-{second.pid}"))
+    write(tmp_path / "notes" / "go")
+    assert first.wait(60) == second.wait(60) == 0
+    for copy in (first, second):
+        assert noted(tmp_path, f"ended-{copy.pid}") == ["{}"]      # no failure to report
+    downloads = noted(tmp_path, "downloads")
+    assert len(downloads) == len(set(downloads)) > 3               # each file once
+    store = DatabaseStore(tmp_path / "db")
+    assert databases.missing(store) == databases.organism_missing(store) == []
+    assert store.installed()["card"]["sequences"] == 5 and is_whole(store.root)
+    assert not (store.root / ".download").exists()
+
+
+def test_the_copy_that_waits_takes_over_from_one_that_is_closed(tmp_path, start):
+    first_launch(tmp_path / "db")
+    first = start("start")
+    until(lambda: noted(tmp_path, "downloads") == ["card"])
+    second = start("start")
+    until(lambda: databases.WAITING in noted(tmp_path, f"said-{second.pid}"))
+    first.kill()
+    write(tmp_path / "notes" / "go")
+    assert second.wait(60) == 0 and noted(tmp_path, f"ended-{second.pid}") == ["{}"]
+    store = DatabaseStore(tmp_path / "db")
+    assert databases.missing(store) == databases.organism_missing(store) == []
+    assert is_whole(store.root) and not (store.root / ".download").exists()
+
+
+@pytest.mark.parametrize("death", ["sequences.fna", "1", "2", "3", "4"])
+def test_a_database_is_whole_or_absent_whenever_its_replacement_dies(tmp_path, start, death):
+    store = first_launch(tmp_path / "db")
+    folder = add_card(store)
+    for suffix in ("nhr", "nin", "nsq"):
+        write(folder / f"sequences.fna.{suffix}", "2")
+    write(tmp_path / "notes" / "go")
+    assert start("replace", death).wait(60) == 9
+    if DatabaseStore(store.root).is_installed("card"):
+        assert is_whole(store.root)
+    assert start("start").wait(60) == 0
+    assert databases.missing(DatabaseStore(store.root)) == [] and is_whole(store.root)
+    assert not (store.root / ".download").exists()
+
+
+def test_a_copy_from_an_earlier_version_that_dies_leaves_no_part(tmp_path, start):
+    add_card(DatabaseStore(tmp_path / "notes" / "old"))
+    store = DatabaseStore(tmp_path / "db")
+    shutil.rmtree(add_card(store))                      # known here, but its files are gone
+    assert start("adopt", "1").wait(60) == 9
+    assert not DatabaseStore(store.root).is_installed("card")
+    assert start("adopt").wait(60) == 0
+    assert DatabaseStore(store.root).is_installed("card")
+
+
+def test_a_copy_that_is_stuck_is_not_waited_for_for_ever(tmp_path, monkeypatch):
+    monkeypatch.setattr(databases, "STUCK", 1)
+    monkeypatch.setattr(databases, "SHORT_WAIT", 0.2)
+    monkeypatch.setattr(netfetch, "install", lambda: None)
+    store, said = shipped(tmp_path / "db"), []
+
+    def progress(_fraction, text):
+        said.append(text)
+        if len(said) < 5:                               # until here the other one gets on
+            databases._sign_of_life(store)
+
+    with databases._alone(DatabaseStore(store.root)):
+        assert databases.install(store, ["card"], progress) == {"card": databases.BUSY}
+        assert len(said) >= 5 and set(said) == {databases.WAITING}
+        # What follows in the same start does not wait all over again.
+        started = time.monotonic()
+        assert databases.install_organisms(store, ["saureus"]) == {"saureus": databases.BUSY}
+        assert time.monotonic() - started < 1
+    assert not store.is_installed("card") and databases.load_failures(store) == {}
+
+
+def test_an_import_does_not_keep_the_window_waiting(tmp_path, monkeypatch):
+    monkeypatch.setattr(databases, "SHORT_WAIT", 0.2)
+    usb, here = downloaded(tmp_path / "usb"), shipped(tmp_path / "db")
+    with databases._alone(DatabaseStore(here.root)):
+        assert databases.import_folder(here, usb.root) == ([], databases.BUSY)
+        assert databases.adopt(here, ["card"], [usb.root]) == []
+    assert not here.is_installed("card") and list(here.root.glob(".import*")) == []
+    imported, _message = import_card_and_typing(here, usb.root)
+    assert "card" in imported
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a read-only folder")
+def test_a_folder_that_cannot_be_written_to_is_named(tmp_path, monkeypatch):
+    monkeypatch.setattr(netfetch, "install", lambda: None)
+    usb, here = downloaded(tmp_path / "usb"), shipped(tmp_path / "db")
+    reason = f"cannot write to the database folder {here.root} (Permission denied)"
+    here.root.chmod(0o555)
+    try:
+        assert databases.install(here, ["card"]) == {"card": reason}
+        assert databases.install_organisms(here, ["ecoli"]) == {"ecoli": reason}
+        assert databases.adopt(here, ["card"], [usb.root]) == []
+        assert databases.import_folder(here, usb.root) == ([], reason)
+    finally:
+        here.root.chmod(0o755)
+
+
+def test_what_is_installed_is_only_replaced_on_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(netfetch, "install", lambda: None)
+    store = DatabaseStore(tmp_path / "db")
+    protein = store.root / "prot" / "protein"
+    write(protein / "meta.tsv", "seqid\tgene\tclass\tsubclass\telement_type\tfam_id\n"
+                                "afp_1\tblaKPC-2\tBETA-LACTAM\tCARBAPENEM\tAMR\tblaKPC\n")
+    write(add_card(store) / "left over.txt")
+    asked = []
+
+    def stage(name, work, progress=None):
+        asked.append(name)
+        write(work / "sequences", ">card~~~KPC-2~~~A1~~~x\nACGT\n")
+        return work
+
+    monkeypatch.setattr(fetch, "stage", stage)
+    monkeypatch.setattr(manager, "makeblastdb", lambda path, kind: None)
+    assert databases.install(store, ["card"]) == {} and asked == []
+    assert databases.install(store, ["card"], force=True) == {} and asked == ["card"]
+    entry = DatabaseStore(store.root).installed()["card"]
+    assert entry["sequences"] == 1 and entry["source"] == databases.source_url("card")
+    assert entry["path"] == "nucl/card" and entry["installed"] > RETRIEVED
+    folder = store.root / "nucl" / "card"
+    assert sorted(path.name for path in folder.iterdir()) == ["meta.tsv", "sequences.fna"]
+    # It is built elsewhere, and still gets its classes from the protein database.
+    assert "BETA-LACTAM\tCARBAPENEM\tAMR" in (folder / "meta.tsv").read_text()
+
+
+# --------------------------------------- a capsule set that cannot be indexed (B144)
+def test_a_capsule_set_that_cannot_be_indexed_does_not_stop_the_rest(tmp_path, monkeypatch,
+                                                                     network):
+    store = shipped(tmp_path / "db")
+    root = databases.organism_root(store) / "hinfluenzae"
+    index = _hinf_nmen_common.makeblastdb
+
+    def disk_full(path, kind="nucl"):
+        assert not (root / "cap").exists()              # a run would type with it already
+        if path.name == "IS1016.fna":
+            raise HydraError("makeblastdb failed (exit code 2)")
+
+    monkeypatch.setattr(_hinf_nmen_common, "makeblastdb", disk_full)
+    assert databases.install_organisms(store, ["hinfluenzae"]) == {
+        "hinfluenzae": "makeblastdb failed (exit code 2)"}
+    assert sorted(path.name for path in root.iterdir()) == ["bla", "ftsI", "mlst"]
+    assert all("bundled" in (root / name / "data.fna").read_text()
+               for name in ("bla", "ftsI", "mlst"))
+    assert databases.organism_missing(store) == list(databases.ORGANISM_DOWNLOADS)
+
+    monkeypatch.setattr(_hinf_nmen_common, "makeblastdb", index)
+    assert databases.install_organisms(store, ["hinfluenzae"]) == {}
+    assert "hinfluenzae" not in databases.organism_missing(store)
+
+
+@pytest.mark.parametrize("death", ["cap_genes.fna", "IS1016.fna", "1"])
+def test_a_program_closed_while_indexing_leaves_no_capsule_set(tmp_path, start, death):
+    store = shipped(tmp_path / "db")
+    root = databases.organism_root(store) / "hinfluenzae"
+    assert start("cap", death).wait(60) == 9
+    assert sorted(path.name for path in root.iterdir()) == ["bla", "ftsI", "mlst"]
+    assert "hinfluenzae" in databases.organism_missing(store)
+    assert start("cap").wait(60) == 0
+    assert "hinfluenzae" not in databases.organism_missing(store)
+    assert (root / "cap" / "IS1016.fna.nsq").exists()
