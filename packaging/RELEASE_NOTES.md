@@ -29,6 +29,7 @@ One release for every platform: the Windows application and the `hydra` command 
 - **Import from folder** accepted incomplete copies, and every genome then failed. A copy is now checked first, and refused with the name of the missing part. It keeps the date the data was downloaded, and it never replaces a database you already have, except a protein database that lacks its point-mutation references.
 - A damaged species file silently switched species naming to the less precise MLST scheme (*Enterobacter hormaechei* could be reported as *E. cloacae*). The other species file is now still used, and every report says that one could not be read and how to repair it.
 - **Shortest contig searched** was ignored by organism typing, so one report could leave out a gene and call it present. All steps now use the same contigs, and the report says how many were left out.
+- Two HYDRA-Win windows opened together at the first start could leave CARD cut short but listed as installed. The second one now waits for the first.
 - After one failed download, **Retry** did not contact the server again until the app was restarted. Downloads also survive a short outage, a file cut short is no longer taken as complete, and the reason for a failure is shown in full.
 - **Remove selected** no longer selects other genomes, quitting stops the search and cleans up, and one unreadable file no longer hides the rest of a folder.
 
