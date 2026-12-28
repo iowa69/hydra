@@ -753,7 +753,9 @@ def build_bundle(db_root: Path, names: tuple[str, ...] = BUNDLED) -> Path:
     pending = list(names)
     for attempt in range(3):
         errors = install(store, pending, force=True)
-        pending = [name for name in pending if name in errors]
+        # The others copy their drug classes from the protein database: without it they
+        # were built without any, and are built again.
+        pending = list(names) if "protein" in errors else [n for n in pending if n in errors]
         if not pending:
             break
         LOG.warning("bundle build: retrying %s in %ds", ", ".join(pending), 60 * (attempt + 1))

@@ -880,3 +880,18 @@ def test_a_program_closed_while_indexing_leaves_no_capsule_set(tmp_path, start, 
     assert start("cap").wait(60) == 0
     assert "hinfluenzae" not in databases.organism_missing(store)
     assert (root / "cap" / "IS1016.fna.nsq").exists()
+
+
+def test_the_bundle_is_built_again_when_the_protein_database_came_late(tmp_path, monkeypatch):
+    rounds = []
+
+    def install(store, names, force=False):
+        rounds.append(sorted(names))
+        return [{"protein": "HTTP 503", "resfinder": "HTTP 503"}, {"resfinder": "HTTP 503"},
+                {}][len(rounds) - 1]
+    monkeypatch.setattr(databases, "install", install)
+    monkeypatch.setattr(databases.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(databases.upstream_fetch, "_get", lambda *_: 1 / 0)  # far enough
+    with pytest.raises(ZeroDivisionError):
+        databases.build_bundle(tmp_path, ("ncbi", "protein", "resfinder"))
+    assert rounds == [["ncbi", "protein", "resfinder"]] * 2 + [["resfinder"]]
