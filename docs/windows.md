@@ -5,7 +5,7 @@
 <p align="center"><b>Giovanni Lorenzin · IOWA-BioTech</b></p>
 
 <p align="center">
-  <a href="https://github.com/iowa69/hydra/releases/latest/download/HYDRA-Win-windows-x64.zip">
+  <a href="https://github.com/iowa69/hydra/releases/download/v1.5.0beta/HYDRA-Win-windows-x64.zip">
     <img src="https://img.shields.io/badge/%E2%AC%87%20Download%20HYDRA--Win%20for%20Windows-2ea44f?style=for-the-badge" alt="Download HYDRA-Win for Windows" height="56">
   </a>
   <br>
