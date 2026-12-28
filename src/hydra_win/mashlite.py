@@ -23,13 +23,17 @@ species logic itself (thresholds, conflict rules) stays upstream's.
 
 from __future__ import annotations
 
+import logging
 import math
 import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
+
+LOG = logging.getLogger("hydra")
 
 # ------------------------------------------------------------ capnp reading
 _MASK64 = (1 << 64) - 1
@@ -49,6 +53,8 @@ class _Message:
         for size in sizes:
             self.segments.append(offset)
             offset += size * 8
+        if offset > len(data):
+            raise ValueError("the end of the file is missing")
 
     def word(self, segment: int, index: int) -> int:
         return struct.unpack_from("<Q", self.data, self.segments[segment] + index * 8)[0]
@@ -177,11 +183,18 @@ _SKETCH_CACHE: dict[str, Sketch] = {}
 
 
 def read_sketch(path: Path | str) -> Sketch:
-    """Parse a Mash ``.msh`` file (64-bit hashes only, which is what k > 16 uses)."""
+    """Parse a Mash ``.msh`` file (64-bit hashes only, which is what k > 16 uses).
+
+    Raises when the file is damaged, also when only a part of it is blank: the
+    species in that part would otherwise never be found, without a word.
+    """
     key = str(Path(path).resolve())
     if key in _SKETCH_CACHE:
         return _SKETCH_CACHE[key]
-    message = _Message(Path(path).read_bytes())
+    data = Path(path).read_bytes()
+    if not data:
+        raise ValueError("the file is empty")
+    message = _Message(data)
     root = message.struct_at(0, 0)
     if root is None:
         raise ValueError(f"{path} is not a Mash sketch")
@@ -211,6 +224,9 @@ def read_sketch(path: Path | str) -> Sketch:
         hashes.append(np.sort(ref.uint64_list(5)))
     if kmer <= 16:
         raise ValueError("32-bit (k <= 16) Mash sketches are not supported")
+    # The hashes are sorted, and no k-mer of a real genome hashes to 0.
+    if not names or not all(name and own.size and own[0] for name, own in zip(names, hashes)):
+        raise ValueError("a part of the file is blank")
     sketch = Sketch(kmer, size, seed, noncanonical, preserve_case, names, hashes)
     _SKETCH_CACHE[key] = sketch
     return sketch
@@ -327,7 +343,8 @@ def sketch_fasta(path: Path | str, k: int, size: int, seed: int = 42,
 
     best = np.zeros(0, dtype=np.uint64)
     for _header, seq in read_fasta(path):
-        text = seq if preserve_case else seq.upper()
+        text = "".join(seq.split())  # Mash skips spaces inside a line too
+        text = text if preserve_case else text.upper()
         hashes = _sequence_hashes(text.encode("ascii", "replace"), k, seed, canonical)
         if hashes.size == 0:
             continue
@@ -394,28 +411,41 @@ def dist(sketch_path: Path | str, query: Path | str) -> list[tuple[str, float, i
 
 
 # ------------------------------------------------------------ integration
+#: The sketch files the last :func:`unreadable` named.
+_UNREADABLE: set[str] = set()
+
+
+def unreadable(sketches: Iterable[Path]) -> dict[Path, str]:
+    """Which of the *sketches* cannot be used, and why. The others stay in memory, so
+    asking at the start of a run costs it nothing."""
+    out = {}
+    for path in sketches:
+        try:
+            read_sketch(path)
+        except Exception as exc:  # noqa: BLE001 - damage can fail in any way
+            out[path] = str(exc) or type(exc).__name__
+    _UNREADABLE.clear()
+    _UNREADABLE.update(map(str, out))
+    return out
+
+
 def _fake_mash(cmd: list[str]) -> subprocess.CompletedProcess:
     """Answer a ``mash dist [-p N] SKETCH QUERY`` command line in-process."""
-    args = [a for a in cmd[2:]]
-    positional = []
-    skip = False
-    for token in args:
-        if skip:
-            skip = False
-            continue
-        if token in ("-p", "-m", "-k", "-s"):
-            skip = True
-            continue
-        if token.startswith("-"):
-            if token == "-r":
-                return subprocess.CompletedProcess(cmd, 1, "", "reads input not supported")
-            continue
-        positional.append(token)
-    if len(positional) != 2:
+    if len(cmd) < 4:
         return subprocess.CompletedProcess(cmd, 1, "", "expected SKETCH QUERY")
-    sketch, query = positional
-    lines = [f"{name}\t{query}\t{distance:g}\t0\t{common}/{denom}"
-             for name, distance, common, denom in dist(sketch, query)]
+    # By position: a file name can start with "-" as well.
+    options, (sketch, query) = cmd[2:-2], cmd[-2:]
+    if "-r" in options:
+        return subprocess.CompletedProcess(cmd, 1, "", "reads input not supported")
+    try:
+        found = dist(sketch, query)
+    except Exception as exc:  # noqa: BLE001 - as Mash does, so that upstream tries the next sketch
+        if sketch not in _UNREADABLE:  # not said yet
+            LOG.warning("%s was not compared with the species in %s: %s", query, sketch, exc)
+        return subprocess.CompletedProcess(cmd, 1, "", str(exc))
+    label = " ".join(query.split())  # no tab or line break: they separate the output
+    lines = [f"{name}\t{label}\t{distance:g}\t0\t{common}/{denom}"
+             for name, distance, common, denom in found]
     return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
 
 
