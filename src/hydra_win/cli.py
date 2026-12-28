@@ -270,9 +270,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.import_db:
             from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
 
-            imported, message = databases.import_folder(DatabaseStore(rt.db_root), args.import_db)
-            (LOG.info if imported else LOG.error)("%s", message)
-            return 0 if imported else 1
+            store = DatabaseStore(rt.db_root)
+            imported, message = databases.import_folder(store, args.import_db)
+            # Nothing to import is only a failure while something is missing.
+            done = bool(imported) or not (databases.missing(store)
+                                          or databases.organism_missing(store))
+            (LOG.info if done else LOG.error)("%s", message)
+            return 0 if done else 1
         if args.fetch_db:
             failures = core.ensure_databases(offline=False)
             for name, error in failures.items():

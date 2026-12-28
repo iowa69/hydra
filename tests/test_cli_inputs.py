@@ -268,3 +268,18 @@ def test_the_reason_a_run_failed_is_in_its_own_log(engine, tmp_path, monkeypatch
     assert text.count(f"ERROR analysis failed: {error}") == 1
     assert ("Traceback" in text) is traceback
     assert not seen and len(LOG.handlers) == before   # the caller reports it on screen
+
+
+# ------------------------------------------------------- import on a complete PC (B50)
+@pytest.mark.parametrize("imported, gone, organisms_gone, code", [
+    (["card"], [], ["saureus"], 0),
+    ([], [], [], 0),            # nothing was missing: not a failure
+    ([], ["card"], [], 1),
+    ([], [], ["saureus"], 1),
+])
+def test_import_db_fails_only_while_something_is_missing(engine, tmp_path, monkeypatch, imported,
+                                                         gone, organisms_gone, code):
+    monkeypatch.setattr(core.databases, "import_folder", lambda store, folder: (imported, "message"))
+    monkeypatch.setattr(core.databases, "missing", lambda store: gone)
+    monkeypatch.setattr(core.databases, "organism_missing", lambda store: organisms_gone)
+    assert cli.main(["--import-db", str(tmp_path)]) == code
