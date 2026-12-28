@@ -502,7 +502,10 @@ REFERENCES: tuple[Reference, ...] = (
         pmid="23827807",
         supports="That the fljAB region, not fljB alone, is what a reference "
                  "method interrogates to confirm a monophasic variant; the "
-                 "basis of the salmonella_h2_locus call.",
+                 "basis of the salmonella_h2_locus call. Note the assay's own "
+                 "targets are the fliB-fliA IS200 junction, fliC and fljB - it "
+                 "does not use iroB, so no flanking gene here is a "
+                 "reimplementation of it.",
     ),
     Reference(
         key="Petrovska2016",
@@ -1371,8 +1374,13 @@ def _call_serovar(rows: list[SerovarRow], antigens: AntigenCalls,
     serogroup = antigens.serogroup
     h1 = antigens.h1
     h2_present = antigens.h2
-    h2_locus_absent = all(_marker_state(markers, g) == "absent"
-                          for g in ("fljB", "fljA", "hin"))
+    # HYDRA-WIN PATCH 10: the same flanking control the h2_locus scheme needs.
+    # This is the branch that builds the serovar formula, so without it an
+    # unavailable marker set still turned biphasic Typhimurium into monophasic
+    # 4,[5],12:i:-, whatever the h2_locus scheme said alongside it.
+    h2_locus_absent = (all(_marker_state(markers, g) == "absent"
+                           for g in ("fljB", "fljA", "hin"))
+                       and _marker_state(markers, "invA") == "present")
     fljB_edge = (antigens.evidence.get("fljB") is not None
                  and antigens.evidence["fljB"].at_contig_edge
                  and antigens.evidence["fljB"].coverage < 99.0)
@@ -1384,12 +1392,14 @@ def _call_serovar(rows: list[SerovarRow], antigens: AntigenCalls,
         h2: str | None = h2_present
     elif h2_locus_absent:
         h2 = "-"
-        notes.append("fljB, fljA and hin are all absent, so the second-phase "
-                     "flagellar operon is deleted and H2 is genuinely negative")
+        notes.append("fljB, fljA and hin are all absent while invA, the genus "
+                     "marker, is present, so the search did run: the "
+                     "second-phase flagellar operon is deleted and H2 is "
+                     "genuinely negative")
     else:
         h2 = None
         states = ", ".join(f"{g} {_marker_state(markers, g)}"
-                           for g in ("fljB", "fljA", "hin"))
+                           for g in ("fljB", "fljA", "hin", "iroB"))
         notes.append(f"no fljB allele was called but the fljBA-hin region is not "
                      f"cleanly absent ({states}); H2 is not determined rather "
                      f"than negative")
@@ -1686,8 +1696,8 @@ def _call_h2_locus(antigens: AntigenCalls,
     the region physically replaced (Garcia2016), so fljA and hin go with fljB.
     """
     states = {gene: _marker_state(markers, gene)
-              for gene in ("fljB", "fljA", "hin", "iroB")}
-    alleles = _marker_rows(markers, ("fljB", "fljA", "hin", "iroB", "fliC"))
+              for gene in ("fljB", "fljA", "hin", "iroB", "invA")}
+    alleles = _marker_rows(markers, ("fljB", "fljA", "hin", "iroB", "invA", "fliC"))
     alleles["fljB_antigen_allele"] = (
         antigens.evidence["fljB"].describe() if antigens.evidence.get("fljB")
         else "no fljB antigen allele called")
@@ -1699,9 +1709,32 @@ def _call_h2_locus(antigens: AntigenCalls,
         call = "intact"
         note = ("fljB, fljA and hin are all present: the second-phase flagellar "
                 "operon is intact and a biphasic serovar is expected")
+    elif all_absent and states["invA"] != "present":
+        # HYDRA-WIN PATCH 10: _marker_state() returns "absent" both for a gene
+        # searched for and not found and for one never searched, so an empty or
+        # unavailable marker set made all_absent trivially true and the module
+        # asserted "H2 is genuinely negative" - ordinary Typhimurium becoming
+        # monophasic 4,[5],12:i:- with full confidence. The contig-edge guard
+        # below cannot catch it: it only inspects markers that exist.
+        #
+        # The control is invA, the genus marker (STM2896), NOT the flanking
+        # iroB (STM2773): in the Spanish monophasic clone the IS26-mediated
+        # deletion runs from STM2758 through iroB itself, so requiring iroB
+        # would report a genuine monophasic isolate as undetermined. invA sits
+        # far outside the deletion hot-spot and cannot be removed by it, so it
+        # answers the only question being asked here - did the marker search
+        # run against a Salmonella assembly at all.
+        call = "not determined"
+        note = ("fljB, fljA and hin were not found, but neither was invA, the "
+                "genus marker that any Salmonella carries. So nothing here was "
+                "established: the marker search did not run, the reference set "
+                "is missing, or this is not a Salmonella. H2 must not be read "
+                "as negative from it - confirm the species first, then the "
+                "fljBA-hin region by serology or by inspecting it directly")
     elif all_absent:
         call = "fljBA-hin absent"
-        note = ("fljB, fljA and hin are all absent: there is no second-phase "
+        note = ("fljB, fljA and hin are all absent while invA, the genus marker, "
+                "is present, so the search did run against a Salmonella: there is no second-phase "
                 "flagellar operon, so H2 is genuinely negative. That is normal "
                 "for the many serovars the scheme lists as monophasic (Typhi, "
                 "Enteritidis, Dublin, Gallinarum, Senftenberg and others); it is "
@@ -1730,7 +1763,8 @@ def _call_h2_locus(antigens: AntigenCalls,
                  "Indonesian S. Typhi")
     return TypingResult(
         scheme="salmonella_h2_locus", call=call,
-        lineage=antigens.h2 or ("-" if found == 0 else "not determined"),
+        lineage=(antigens.h2 or ("not determined" if call == "not determined"
+                                 else "-" if found == 0 else "not determined")),
         alleles=alleles, loci_found=found, loci_total=3, note=note,
     )
 

@@ -149,6 +149,10 @@ class NucleotideScreener:
                 min_identity = spec.default_identity
             if spec.default_coverage is not None and not thresholds.was_set("min_coverage"):
                 min_coverage = spec.default_coverage
+        # HYDRA-WIN PATCH 7: a cut-off for this one database beats both.
+        own_identity, own_coverage = thresholds.per_database.get(name, (None, None))
+        min_identity = min_identity if own_identity is None else own_identity
+        min_coverage = min_coverage if own_coverage is None else own_coverage
 
         out_tab = workdir / f"{name}.blastn.tsv"
         LOG.info("screening %d contigs from %d samples against %s (%s sequences)",

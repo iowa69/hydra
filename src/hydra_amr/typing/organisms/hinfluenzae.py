@@ -1058,16 +1058,40 @@ def _call_pbp3(assembly: Path, contigs: dict[str, str], root: Path,
                                 aligned_query=hit.aligned_query,
                                 aligned_subject=hit.aligned_subject,
                                 offset=max(0, hit.query_start - 1))
+    # HYDRA-WIN PATCH 11: which scheme positions the comparison actually read.
+    # With equal lengths it is positional and every residue is examined;
+    # otherwise only the aligned reference interval was walked, and
+    # substitutions() returns [] - indistinguishable from "no differences" -
+    # when it has neither equal lengths nor alignment strings. Without this a
+    # genuine stage 3 PBP3 whose best HSP stopped short of the 512-KTG region
+    # was reported "stage 0, wild type ... the Rd KW20 reference sequence over
+    # every position the scheme uses", which is read as BLNAS: a fabricated
+    # negative with explicit reassurance, in the call that decides therapy.
+    if protein and len(protein) == len(reference):
+        unchecked: list[int] = []
+    elif hit.aligned_query and hit.aligned_subject:
+        examined = range(hit.query_start, hit.query_end + 1)
+        unchecked = [pos for pos, _res in PBP3_POSITIONS if pos not in examined]
+    else:
+        unchecked = [pos for pos, _res in PBP3_POSITIONS]
+    unchecked_ktg = [pos for pos in unchecked if pos in (385, 389, 517, 526, 528)]
+
     named = _named_substitutions(subs)
     alleles["ftsI_substitutions"] = ", ".join(subs) if subs else "none"
+    alleles["pbp3_positions_not_examined"] = (
+        ", ".join(str(pos) for pos in unchecked) if unchecked
+        else "none; every scheme position was read")
     alleles["pbp3_scheme_positions"] = ", ".join(named) if named else "none"
     found = set(named)
     essential = sorted(found & set(PBP3_ESSENTIAL))
     alleles["essential_substitution"] = (
         "; ".join(f"{sub}: {PBP3_ESSENTIAL[sub]}" for sub in essential)
         if essential else
-        "none; without a substitution near the 512-KTG motif the pattern is not a "
-        "resistant PBP3 whatever else is substituted")
+        (f"not established: residues {', '.join(str(p) for p in unchecked_ktg)} "
+         f"were not covered by the alignment, and they are the positions the "
+         f"scheme turns on" if unchecked_ktg else
+         "none; without a substitution near the 512-KTG motif the pattern is not a "
+         "resistant PBP3 whatever else is substituted"))
     stage, group = _pbp3_group(found)
     subgroup = _pbp3_subgroup(group, found)
     if group:
@@ -1092,6 +1116,18 @@ def _call_pbp3(assembly: Path, contigs: dict[str, str], root: Path,
                 f"substitution, so this is a susceptible PBP3. Isolates of this kind are "
                 f"reported as beta-lactamase-negative ampicillin-susceptible unless the "
                 f"MIC says otherwise. {PBP3_STAGE_MEANING[0]}")
+    elif unchecked:
+        call = "not determined"
+        lineage = "not determined"
+        note = (f"no substitution was found, but {len(unchecked)} of the "
+                f"{len(PBP3_POSITIONS)} scheme positions were not covered by the "
+                f"alignment ({', '.join(str(pos) for pos in unchecked)}), so this "
+                f"is not a wild-type result. A stage 0 call here would assert that "
+                f"residues the comparison never read are unsubstituted"
+                + (f", and {', '.join(str(p) for p in unchecked_ktg)} near the "
+                   f"379-SSN and 512-KTG motifs are among them, which is what the "
+                   f"stage system turns on" if unchecked_ktg else "")
+                + ". Confirm the beta-lactam phenotype by MIC")
     else:
         call = "stage 0, wild type"
         lineage = "susceptible PBP3 (sPBP3)"

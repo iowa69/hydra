@@ -10,18 +10,27 @@ from a separate ``blastn`` against the organism's reference loci.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 from ..config import Config
 from ..db.manager import DatabaseStore, makeblastdb
+from ..db.registry import protein_dir
 from ..records import Hit
 from ..seqio import read_fasta, read_fasta_dict, read_fasta_subset
 from ..utils import LOG, natural_key, revcomp, translate
 from .blast import (Hsp, blast, check_db_exists, deduplicate, interval_length,
                     merge_hsps, merge_intervals, overlap_length)
+from .families import FamilyRules
 from .mutations import MutationCatalog, evaluate, multi_residue, walk_alignment
 from .nucl import QueryBatch
 
+
+#: HYDRA-WIN PATCH 5: the initiation codons of the bacterial code (NCBI table
+#: 11). A gene that starts with one is read from methionine, so a TTG- or
+#: GTG-initiated gene identical to its reference is an exact match, as
+#: AMRFinderPlus calls it, although blastx translates that codon as L or V.
+START_CODONS = frozenset({"ATG", "GTG", "TTG", "CTG", "ATT", "ATC", "ATA"})
 
 #: The K. pneumoniae species complex, where most rules below are established.
 _KPSC = {"Klebsiella_pneumoniae", "Klebsiella_oxytoca",
@@ -125,7 +134,8 @@ def query_frame(hsp: Hsp) -> int:
     return -(((hsp.qlen - hsp.qstart) % 3) + 1)
 
 
-def frameshifted(hsps: list[Hsp], reference_length: int) -> bool:
+def frameshifted(hsps: list[Hsp], reference_length: int,
+                 offsets: list[int] | None = None) -> bool:
     """True when the alignments at one locus change reading frame.
 
     A frameshift is invisible to a coverage test. An indel of one or two bases
@@ -140,14 +150,44 @@ def frameshifted(hsps: list[Hsp], reference_length: int) -> bool:
     what separates this from a second, intact copy of the gene elsewhere, which
     may sit in any frame for reasons that have nothing to do with disruption.
     """
-    ordered = sorted(hsps, key=lambda h: min(h.qstart, h.qend))
-    for left, right in zip(ordered, ordered[1:]):
-        gap = min(right.qstart, right.qend) - max(left.qstart, left.qend)
-        # Within one gene's span: the pieces of a broken gene stay together.
-        if not -60 <= gap <= reference_length * 3:
-            continue
-        if query_frame(left) != query_frame(right):
-            return True
+    # HYDRA-WIN PATCH 21: read the frame from true contig coordinates, require
+    # one strand, and ignore an alignment contained in another.
+    #
+    # nucl.build_query_batch splits a contig over 300 kb into chunks that step
+    # 280,000 bp, and query_frame() reads hsp.qstart, which is chunk-local.
+    # 280000 % 3 == 1, so the very same ORF reports one frame from one chunk and
+    # a different frame from the next: an intact mgrB at contig position 285,000
+    # reads frame 3 in chunk 0 and frame 2 in chunk 1. Every loss-of-function
+    # locus here is chromosomal, so a chromosome-scale contig is the normal case,
+    # and a false frameshift on mgrB or ompK35 is a false report of colistin or
+    # carbapenem resistance.
+    #
+    # Opposite strands were also compared as though they were one broken ORF,
+    # and at this function's permissive evalue a short repeat shadow contained
+    # inside a real alignment counted as a second piece of the gene.
+    if offsets is None:
+        offsets = [0] * len(hsps)
+    pairs = sorted(zip(hsps, offsets),
+                   key=lambda item: min(item[0].qstart, item[0].qend) + item[1])
+    for i, (left, left_off) in enumerate(pairs):
+        l_lo = min(left.qstart, left.qend) + left_off
+        l_hi = max(left.qstart, left.qend) + left_off
+        for right, right_off in pairs[i + 1:]:
+            if left.strand != right.strand:
+                continue
+            r_lo = min(right.qstart, right.qend) + right_off
+            r_hi = max(right.qstart, right.qend) + right_off
+            gap = r_lo - l_hi
+            if gap > reference_length * 3:
+                break
+            if gap < -60:
+                continue
+            # A shadow alignment sitting inside the other is not a second piece.
+            shorter = min(l_hi - l_lo + 1, r_hi - r_lo + 1)
+            if overlap_length((l_lo, l_hi), (r_lo, r_hi)) >= 0.8 * shorter:
+                continue
+            if (l_lo % 3) != (r_lo % 3):
+                return True
     return False
 
 
@@ -269,6 +309,27 @@ def loss_of_function_call(gene: str, organism: str | None,
     return identity >= rule["min_identity"]
 
 
+def _is_exact(hit) -> bool:
+    """True only for a single, ungapped alignment identical over the whole reference.
+
+    HYDRA-WIN PATCH 20: identity and coverage alone were the whole test, and
+    merge_hsps groups HSPs by (query, subject, strand) - not by reading frame.
+    A gene carrying a frameshift or a short insertion splits into two blastx
+    HSPs that are each 100% identical and together cover the reference end to
+    end, so the merged hit reported identity 100.0, coverage 100.0 and
+    n_hsps 2. That satisfied the test, and a frameshifted pseudogene was
+    reported EXACTX / COMPLETE under the exact allele name - for blaKPC-2, an
+    identical-to-reference carbapenemase that does not work. EXACTX is
+    AMRFinderPlus's claim that the protein matches a known allele exactly, and
+    a protein interrupted in two frames matches nothing exactly. A genuine
+    exact match is one ungapped block, so requiring that costs nothing.
+    """
+    return (hit.n_hsps == 1
+            and hit.gaps == 0
+            and hit.identity_pct >= 99.999
+            and hit.coverage_pct >= 99.999)
+
+
 class ProteinScreener:
     """AMRFinderPlus-equivalent translated search plus point-mutation calling."""
 
@@ -276,12 +337,31 @@ class ProteinScreener:
         self.store = store
         self.config = config
         self._catalogs: dict[str | None, MutationCatalog] = {}
+        self._rules: FamilyRules | None | bool = False
 
     def catalog(self, organism: str | None) -> MutationCatalog:
         """Mutation catalogue for one organism, built once and reused."""
         if organism not in self._catalogs:
             self._catalogs[organism] = MutationCatalog(self.store.root, organism)
         return self._catalogs[organism]
+
+    def family_rules(self) -> FamilyRules | None:
+        """HYDRA-WIN PATCH 5: AMRFinderPlus's curated per-family cut-offs.
+
+        An identity given explicitly (--protein-min-identity) replaces every
+        curated one, as ``amrfinder -i`` does; otherwise each family's own
+        applies, and 90% where NCBI sets none.
+        """
+        if self._rules is False:
+            thresholds = self.config.thresholds
+            explicit = thresholds.was_set("protein_min_identity")
+            self._rules = FamilyRules.load(
+                protein_dir(self.store.root),
+                identity=thresholds.protein_min_identity if explicit else None,
+                partial_coverage=thresholds.protein_partial_coverage,
+                complete_coverage=thresholds.protein_min_coverage,
+                identity_cap=thresholds.protein_identity_cap)
+        return self._rules
 
     # ------------------------------------------------------------------ genes
     def _lof_reference_fasta(self, handle, workdir: Path) -> Path | None:
@@ -380,7 +460,8 @@ class ProteinScreener:
             key = (piece.sample, gene)
             if key not in best or coverage > best[key][0]:
                 best[key] = (coverage, hsp, piece, meta)
-            by_contig.setdefault((piece.sample, gene, piece.contig), []).append(hsp)
+            by_contig.setdefault((piece.sample, gene, piece.contig), []).append(
+                (hsp, piece))
 
         # The flank tests below read sequence, not alignments. The batch FASTA
         # holds every contig of every sample in the run, so only the contigs
@@ -394,10 +475,22 @@ class ProteinScreener:
         out: dict[str, list[Hit]] = {}
         for (sample, gene), (coverage, hsp, piece, meta) in best.items():
             rule = LOSS_OF_FUNCTION[gene]
-            broken_frame = any(
-                frameshifted(group, hsp.slen)
-                for (s, g, _contig), group in by_contig.items()
-                if s == sample and g == gene)
+            # HYDRA-WIN PATCH 21: this asked whether ANY contig of the sample
+            # carried a frame change for this gene - "_contig" was discarded -
+            # so a broken remnant on a plasmid condemned an intact chromosomal
+            # copy. Only the locus the reported hit actually sits at counts.
+            best_lo = min(hsp.qstart, hsp.qend) + piece.offset
+            best_hi = max(hsp.qstart, hsp.qend) + piece.offset
+            window = hsp.slen * 3 + 60
+            at_locus = [
+                (cand, cand_piece)
+                for cand, cand_piece in by_contig.get((sample, gene, piece.contig), ())
+                if min(cand.qstart, cand.qend) + cand_piece.offset <= best_hi + window
+                and max(cand.qstart, cand.qend) + cand_piece.offset >= best_lo - window
+            ]
+            broken_frame = frameshifted(
+                [c for c, _ in at_locus], hsp.slen,
+                [cp.offset for _, cp in at_locus])
             stop_at = premature_stop(hsp, hsp.slen)
             edge = edge_frameshift(references.get(hsp.sseqid, ""),
                                    contigs.get(hsp.qseqid, ""), hsp)
@@ -449,9 +542,9 @@ class ProteinScreener:
                 evidence={"kind": "disruption", "hsp": hsp, "offset": piece.offset,
                           "contig": piece.contig, "reason": reason,
                           "reference": references.get(hsp.sseqid, ""),
-                          "pieces": [(h, batch.id_map[h.qseqid])
-                                     for (s, g, _contig), group in by_contig.items()
-                                     if s == sample and g == gene for h in group]},
+                          # HYDRA-WIN PATCH 21: the alignments at this locus, not
+                          # every alignment of this gene anywhere in the sample.
+                          "pieces": list(at_locus)},
             ))
         return out
 
@@ -509,11 +602,60 @@ class ProteinScreener:
                 if not ("nonsense" in hit.note and hit.gene in stops))
         return results
 
+    @staticmethod
+    def _read_start_codons(batch: QueryBatch, hsps: list[Hsp]) -> list[Hsp]:
+        """HYDRA-WIN PATCH 5: an alternative start codon matches the reference's Met."""
+        candidates = [h for h in hsps if h.sub_lo == 1 and h.sseq[:1] == "M"
+                      and h.qseq[:1] not in ("", "M", "-")]
+        if not candidates:
+            return hsps
+        sequences = read_fasta_subset(batch.path, {h.qseqid for h in candidates})
+        fixed: dict[int, Hsp] = {}
+        for hsp in candidates:
+            seq = sequences.get(hsp.qseqid, "")
+            codon = (seq[hsp.q_lo - 1:hsp.q_lo + 2] if hsp.strand == "+"
+                     else revcomp(seq[max(0, hsp.q_hi - 3):hsp.q_hi]))
+            if codon.upper() in START_CODONS:
+                nident = hsp.nident + 1
+                fixed[id(hsp)] = dataclasses.replace(
+                    hsp, nident=nident, mismatch=max(0, hsp.mismatch - 1),
+                    pident=100.0 * nident / hsp.length if hsp.length else hsp.pident,
+                    qseq="M" + hsp.qseq[1:])
+        return [fixed.get(id(h), h) for h in hsps]
+
+    def _fusion_parts(self, handle) -> dict[str, list[dict]]:
+        """HYDRA-WIN PATCH 5: accession -> the metadata of each part, in order."""
+        cached = getattr(self, "_fusions", None)
+        if cached is not None and cached[0] is handle:
+            return cached[1]
+        parts: dict[str, list[dict]] = {}
+        for meta in (getattr(handle, "meta", None) or {}).values():
+            if int(meta.get("fusion_total") or 1) > 1:
+                parts.setdefault(meta.get("accession", ""), []).append(meta)
+        for rows in parts.values():
+            rows.sort(key=lambda m: int(m.get("fusion_part") or 0))
+        self._fusions = (handle, parts)
+        return parts
+
     def _call_genes(self, batch: QueryBatch, hsps: list[Hsp], handle,
                     organism_by_sample: dict[str, str | None],
                     thresholds) -> dict[str, list[Hit]]:
+        hsps = self._read_start_codons(batch, hsps)
+        # HYDRA-WIN PATCH 5: a stop codon before the end of the reference makes the
+        # call INTERNAL_STOP, as in AMRFinderPlus: the gene may not be functional.
+        # Every reference ends with its own '*', so a stop aligned to that one is
+        # simply where the gene ends.
+        stops: dict[tuple, list[tuple[int, int]]] = {}
+        for hsp in hsps:
+            if any(q == "*" and s != "*" for q, s in zip(hsp.qseq, hsp.sseq)):
+                stops.setdefault((hsp.qseqid, hsp.sseqid, hsp.strand), []).append(
+                    (hsp.q_lo, hsp.q_hi))
+        fusions = self._fusion_parts(handle)
         merged = merge_hsps(hsps, query_scale=3.0)
         per_sample: dict[str, list[tuple]] = {}
+        # HYDRA-WIN PATCH 19: the susceptible references are collected here,
+        # before the POINT filter below can discard them. See the diversion.
+        per_sample_susceptible: dict[str, list[tuple]] = {}
         for hit in merged:
             meta = handle.meta_for(hit.sseqid)
             if not meta:
@@ -525,6 +667,20 @@ class ProteinScreener:
             accession = meta.get("accession", "")
             if accession in catalog.suppress:
                 continue
+            # HYDRA-WIN PATCH 19: divert the susceptible references before the
+            # POINT filter. They are catalogued with element_subtype POINT - the
+            # installed AMRProt gives amrR exactly that - so the filter below
+            # dropped every one of them before it could reach per_sample, and
+            # _call_susceptible, which reads per_sample, was handed nothing at
+            # all. The whole SUSCEPTIBLEX path was dead: a mosaic PBP or a
+            # diverged mgrB that resistance depends on was never called. They
+            # are reported only through _call_susceptible, by divergence, so
+            # they are kept out of the acquired-gene list either way.
+            if accession in catalog.susceptible:
+                if hit.coverage_pct >= thresholds.protein_partial_coverage:
+                    per_sample_susceptible.setdefault(
+                        piece.sample, []).append((hit, piece, meta))
+                continue
             # Reference proteins that exist only to anchor point mutations (gyrA,
             # rpoB, the PBPs) are core housekeeping genes present in every genome;
             # they are not acquired resistance and are left to the mutation caller.
@@ -535,12 +691,38 @@ class ProteinScreener:
                 continue
             if hit.coverage_pct < thresholds.protein_partial_coverage:
                 continue
-            if hit.identity_pct < thresholds.protein_min_identity:
-                continue
-            per_sample.setdefault(piece.sample, []).append((hit, piece, meta))
+            # HYDRA-WIN PATCH 5: each gene family's curated cut-off, applied as
+            # AMRFinderPlus applies it. The susceptible references sit outside its
+            # hierarchy there too, and keep the default rule.
+            rules = self.family_rules()
+            assignment = None
+            if rules is None:
+                if hit.identity_pct < thresholds.protein_min_identity:
+                    continue
+            else:
+                exact = _is_exact(hit)
+                parts = fusions.get(accession) if int(meta.get("fusion_total") or 1) > 1 else None
+                if parts:
+                    # A fusion protein is named by every part (aac(6')-Ie/aph(2'')-Ia),
+                    # and half of one is not reported (amr_report.cpp, PD-1032).
+                    if hit.coverage_pct < thresholds.protein_min_coverage:
+                        continue
+                    assignment = rules.assign_fusion(
+                        [(m.get("gene", ""), m.get("fam_id", ""), int(m.get("reportable") or 2))
+                         for m in parts], hit.identity_pct, hit.coverage_pct, exact=exact)
+                else:
+                    assignment = rules.assign(
+                        meta.get("gene", hit.sseqid), meta.get("fam_id", ""), hit.identity_pct,
+                        hit.coverage_pct, exact=exact,
+                        reference_reportable=int(meta.get("reportable") or 2))
+                if assignment is None or not assignment.reportable:
+                    continue
+            per_sample.setdefault(piece.sample, []).append((hit, piece, meta, assignment))
 
         out: dict[str, list[Hit]] = {}
-        for sample, entries in per_sample.items():
+        for sample in list(dict.fromkeys(
+                list(per_sample) + list(per_sample_susceptible))):
+            entries = per_sample.get(sample, [])
             entries = deduplicate(
                 entries,
                 key_span=lambda e: (e[0].query_start + e[1].offset, e[0].query_end + e[1].offset),
@@ -552,17 +734,39 @@ class ProteinScreener:
                 else self.config.overlap_fraction,
             )
             hits: list[Hit] = []
-            for merged_hit, piece, meta in entries:
-                exact = merged_hit.identity_pct >= 99.999 and merged_hit.coverage_pct >= 99.999
+            for merged_hit, piece, meta, assignment in entries:
+                exact = _is_exact(merged_hit)
                 partial = merged_hit.coverage_pct < thresholds.protein_min_coverage
                 if partial and merged_hit.coverage_pct < thresholds.protein_partial_coverage:
                     continue
                 method = "EXACTX" if exact else ("PARTIALX" if partial else "BLASTX")
+                resolution = "PARTIAL" if partial else "COMPLETE"
+                if any(lo >= merged_hit.query_start and hi <= merged_hit.query_end
+                       for lo, hi in stops.get((merged_hit.qseqid, merged_hit.sseqid,
+                                                merged_hit.strand), ())):
+                    method = resolution = "INTERNAL_STOP"
+                gene = meta.get("gene", merged_hit.sseqid)
+                product = meta.get("product", "")
+                closest, note = "", ""
+                if assignment is not None and assignment.symbol != gene:
+                    # Named by its family (HYDRA-WIN PATCH 5); an allele reference
+                    # stays visible as the closest one.
+                    closest = gene if gene != meta.get("fam_id", gene) else ""
+                    note = assignment.explain(closest)
+                    gene = assignment.symbol
+                if assignment is not None and assignment.name:
+                    product = assignment.name
+                if merged_hit.n_hsps > 1:
+                    blocks = (f"the reference aligns in {merged_hit.n_hsps} blocks, "
+                              f"so this is not an exact allele match: the gene may "
+                              f"carry a frameshift or an insertion")
+                    note = f"{note}; {blocks}" if note else blocks
                 hits.append(Hit(
                     sample=sample, database="protein",
-                    gene=meta.get("gene", merged_hit.sseqid),
+                    gene=gene, closest=closest, note=note,
+                    rule_identity=None if assignment is None else assignment.required_identity,
                     accession=meta.get("accession", ""),
-                    product=meta.get("product", ""),
+                    product=product,
                     element_type=meta.get("element_type", "AMR"),
                     element_subtype=meta.get("element_subtype", "AMR"),
                     drug_class=meta.get("class", ""), subclass=meta.get("subclass", ""),
@@ -571,11 +775,12 @@ class ProteinScreener:
                     strand=merged_hit.strand, coverage=merged_hit.coverage_string,
                     coverage_pct=merged_hit.coverage_pct, identity_pct=merged_hit.identity_pct,
                     gaps=merged_hit.gaps, bitscore=merged_hit.bitscore,
-                    method=method, resolution="PARTIAL" if partial else "COMPLETE",
+                    method=method, resolution=resolution,
                 ))
             # Mosaic PBP-style calls: identity *below* the catalogued cutoff is the signal.
             hits.extend(self._call_susceptible(
-                sample, entries, self.catalog(organism_by_sample.get(sample))))
+                sample, per_sample_susceptible.get(sample, []),
+                self.catalog(organism_by_sample.get(sample))))
             hits.sort(key=lambda h: (h.sequence, h.start))
             out[sample] = hits
 
@@ -585,7 +790,7 @@ class ProteinScreener:
     def _call_susceptible(sample: str, entries, catalog: MutationCatalog) -> list[Hit]:
         """Report proteins whose divergence from a susceptible reference confers resistance."""
         best: dict[str, tuple] = {}
-        for merged_hit, piece, meta in entries:
+        for merged_hit, piece, meta, *_ in entries:
             accession = meta.get("accession", "")
             if accession not in catalog.susceptible:
                 continue
@@ -765,7 +970,7 @@ class ProteinScreener:
         hsps = blast(
             "blastn", batch.path, catalog.dna_reference, out_tab,
             threads=threads, evalue=1e-20, task="blastn",
-            perc_identity=thresholds.mutation_min_identity - 10.0,
+            perc_identity=max(0.0, thresholds.mutation_min_identity - 10.0),  # PATCH 7
             max_target_seqs=1000, with_alignment=True,
         )
         by_target: dict[tuple[str, str, str], list[Hsp]] = {}

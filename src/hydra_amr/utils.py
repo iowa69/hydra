@@ -60,6 +60,13 @@ def die(message: str, code: int = 1) -> None:
     raise HydraError(message)
 
 
+#: HYDRA-WIN PATCH: an optional callable ``hook(cmd, has_input) -> (cmd, kwargs)``
+#: that may rewrite a command line and add ``subprocess.run`` keyword arguments
+#: before it runs. Hydra-win uses it on Windows to hide console windows and to
+#: hand BLAST+ paths it can parse (no spaces, ASCII only). ``None`` upstream.
+RUN_HOOK = None
+
+
 def run(
     cmd: Sequence[str],
     *,
@@ -74,6 +81,9 @@ def run(
     Raises HydraError with the captured stderr when the command fails.
     """
     cmd = [str(c) for c in cmd]
+    extra_kwargs: dict = {}
+    if RUN_HOOK is not None:  # HYDRA-WIN PATCH
+        cmd, extra_kwargs = RUN_HOOK(cmd, stdin_data is not None)
     LOG.debug("exec: %s", " ".join(cmd))
     started = time.time()
     stdout_handle = None
@@ -90,6 +100,7 @@ def run(
             stderr=subprocess.PIPE if capture else None,
             text=True,
             env=env,
+            **extra_kwargs,  # HYDRA-WIN PATCH
         )
     except FileNotFoundError as exc:
         raise HydraError(

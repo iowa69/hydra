@@ -436,7 +436,8 @@ def test_frameshift_detected_when_alignments_change_reading_frame():
     """
     def hsp(qstart, qend, sstart, send, pident=99.7):
         return SimpleNamespace(qstart=qstart, qend=qend, sstart=sstart, send=send,
-                               qlen=5_000_000, pident=pident, slen=359)
+                               qlen=5_000_000, pident=pident, slen=359,
+                               strand="+")
 
     head = hsp(3_570_610, 3_570_693, 1, 28, 100.0)
     tail = hsp(3_570_690, 3_571_685, 28, 359)
@@ -447,7 +448,8 @@ def test_frameshift_detected_when_alignments_change_reading_frame():
 def test_intact_gene_in_one_frame_is_not_frameshifted():
     def hsp(qstart, qend, sstart, send):
         return SimpleNamespace(qstart=qstart, qend=qend, sstart=sstart, send=send,
-                               qlen=5_000_000, pident=99.0, slen=359)
+                               qlen=5_000_000, pident=99.0, slen=359,
+                               strand="+")
 
     assert frameshifted([hsp(1_000, 1_080, 1, 27),
                          hsp(1_081, 2_074, 28, 359)], 359) is False
@@ -457,7 +459,8 @@ def test_a_separate_copy_elsewhere_is_not_a_frameshift():
     """Two intact copies far apart may sit in any frames; that is not disruption."""
     def hsp(qstart, qend):
         return SimpleNamespace(qstart=qstart, qend=qend, sstart=1, send=359,
-                               qlen=5_000_000, pident=99.0, slen=359)
+                               qlen=5_000_000, pident=99.0, slen=359,
+                               strand="+")
 
     assert frameshifted([hsp(1_000, 2_077), hsp(900_000, 900_001 + 1076)], 359) is False
 
@@ -1070,13 +1073,35 @@ def test_resfinder_copy_suffixes_normalise_away():
 def test_vfdb_header_conversion():
     header = ("VFG037176(gb|WP_001081735) (plc1) phospholipase C "
               "[Phospholipase C (VF0470) - Exotoxin (VFC0235)] [Acinetobacter baumannii ACICU]")
-    assert vfdb_header(header) == "vfdb~~~plc1~~~WP_001081735~~~phospholipase C"
+    assert vfdb_header(header) == ("vfdb~~~plc1~~~WP_001081735~~~phospholipase C "
+                                   "[Phospholipase C (VF0470) - Exotoxin]")
+
+
+def test_a_vfdb_label_without_an_accession_keeps_its_gene_name():
+    """120 core records have none, and were reported by record number instead."""
+    header = ("VFG037231 (basI) phosphopantetheinyl transferase component "
+              "[Acinetobactin (VF0467) - Nutritional/Metabolic factor (VFC0272)] "
+              "[Acinetobacter baumannii ACICU]")
+    assert vfdb_header(header) == (
+        "vfdb~~~basI~~~VFG037231~~~phosphopantetheinyl transferase component "
+        "[Acinetobactin (VF0467) - Nutritional/Metabolic factor]")
+
+
+def test_the_shipped_vfdb_core_set_needs_no_network(tmp_path):
+    from hydra_amr.db.fetch import VFDB_DATE, stage
+    from hydra_amr.seqio import read_fasta
+
+    staged = stage("vfdb", tmp_path)
+    names = [header.split("~~~")[1] for header, _seq in read_fasta(staged / "sequences")]
+    assert len(names) == 4912
+    assert not [name for name in names if name.startswith("VFG0")]
+    assert VFDB_DATE in (staged / "version.txt").read_text(encoding="utf-8")
 
 
 def test_vfdb_keeps_upstreams_accession_as_a_gene_symbol():
     """VFDB names a record after its accession when no gene symbol is known."""
     header = "VFG000710(gb|AAC38364) (AAC38364) Orf1 [Ler (VF0189) - Regulation (VFC0301)]"
-    assert vfdb_header(header) == "vfdb~~~AAC38364~~~AAC38364~~~Orf1"
+    assert vfdb_header(header) == "vfdb~~~AAC38364~~~AAC38364~~~Orf1 [Ler (VF0189) - Regulation]"
 
 
 def test_every_database_a_full_install_needs_can_be_fetched():

@@ -291,6 +291,60 @@ class DatabaseStore:
                     databases[new] = databases.pop(old)
         return self._manifest
 
+    def _protein_dir(self) -> Path:
+        """Where the protein store is: the recorded path, else the folder name
+        used before the database was renamed."""
+        entry = self.manifest()["databases"].get("protein") or {}
+        return self.root / (entry.get("path") or Path("prot") / "amrfinderplus")
+
+    def protein_lengths_are_stale(self) -> bool:
+        """Whether the installed protein lengths still count the stop codon."""
+        prot_dir = self._protein_dir()
+        fasta = prot_dir / "AMRProt.fa"
+        if not fasta.exists() or not (prot_dir / "meta.tsv").exists():
+            return False
+        return any(seq.endswith("*") for _header, seq in read_fasta(fasta))
+
+    def repair_protein_lengths(self) -> int:
+        """Fix an installed protein store built before PATCH 8. Returns rows fixed.
+
+        PATCH 8 strips each AMRProt sequence's stop codon at import, but an
+        install made before it keeps a store whose lengths are the protein
+        length plus one - and since every protein coverage is divided by that
+        length, those users keep reading a reference as PARTIAL where
+        AMRFinderPlus reads COMPLETE. Nothing forced a re-import, so the fix
+        reached only new installs.
+
+        The repair needs no download: the installed AMRProt.fa is the copy the
+        lengths were taken from, so a store whose sequences still end in "*" is
+        exactly the stale case, and stripping them locally restores agreement.
+        The BLAST database is rebuilt from the corrected FASTA.
+        """
+        prot_dir = self._protein_dir()
+        fasta, meta_path = prot_dir / "AMRProt.fa", prot_dir / "meta.tsv"
+        if not self.protein_lengths_are_stale():
+            return 0      # not installed, or already stripped
+        fixed = [(header, seq.rstrip("*")) for header, seq in read_fasta(fasta)]
+        lengths = {header.split()[0]: len(seq) for header, seq in fixed}
+        meta = self.load_meta(meta_path)
+        changed = 0
+        for seqid, row in meta.items():
+            true_length = lengths.get(seqid)
+            if true_length is not None and row.get("length") != str(true_length):
+                row["length"] = str(true_length)
+                changed += 1
+        if not changed:
+            return 0
+        rows = [{"seqid": seqid, **row} for seqid, row in meta.items()]
+        write_fasta(fasta, [(header.split()[0], seq) for header, seq in fixed], wrap=0)
+        self._write_meta(meta_path, rows,
+                         columns=META_COLUMNS + ("fam_id", "reportable", "fusion_part",
+                                                 "fusion_total", "length", "part_of_gene"))
+        makeblastdb(fasta, "prot")
+        LOG.info("repaired %d protein reference lengths that counted the stop codon",
+                 changed)
+        return changed
+
     def _save_manifest(self) -> None:
         """Write the manifest atomically so a reader never sees a partial file."""
         self.root.mkdir(parents=True, exist_ok=True)
@@ -658,6 +712,16 @@ class DatabaseStore:
         for i, (header, seq) in enumerate(read_fasta(src_prot)):
             if not seq:
                 continue
+            # HYDRA-WIN PATCH 8: every AMRProt sequence ends with its stop
+            # codon, and importing it verbatim made slen the protein length
+            # plus one, so every protein coverage ran low (median 0.31 pp,
+            # worst 3.46 pp; over 0.5 pp on 765 references). That is enough to
+            # read 90% of a reference as PARTIAL where AMRFinderPlus reads
+            # COMPLETE. _lof_reference_fasta already strips it for the same
+            # reason. The isolate's own stop then falls outside the alignment,
+            # which leaves the internal-stop test untouched.
+            # A few references end in two; none of them belongs to the protein.
+            seq = seq.rstrip("*")
             info = parse_amrprot_header(header)
             seqid = f"afp_{i:06d}"
             famrow = fam.get(info["fam_id"], {})

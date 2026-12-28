@@ -1,0 +1,388 @@
+Engine changes between Hydra 1.4.0 and 1.5.0
+========================================
+
+Until 1.4.0 the Windows application (HYDRA-Win 0.1.0 to 0.7.0) lived in its own
+repository with a corrected copy of this engine. From 1.5.0 there is one
+repository and one engine, and it is the corrected one. Each correction is
+marked "HYDRA-WIN PATCH n" in src/hydra_amr and explained here under the same
+number; "upstream" below means Hydra 1.4.0, commit 75ecbe8.
+
+1. utils.py   - adds the module attribute RUN_HOOK (default None) and, inside
+                run(), lets that hook rewrite the command line and add
+                subprocess.run() keyword arguments. Hydra-win installs a hook
+                (hydra_win/winsafe.py) that, on every external command:
+                  * hides the console window (CREATE_NO_WINDOW) and detaches stdin;
+                  * runs the tool from a fixed, space-free ASCII working directory
+                    and hands BLAST+ relative paths for -db/-query/-out/-in,
+                    because BLAST+ mis-parses spaces in -db, cannot open
+                    non-ASCII paths on Windows, and makeblastdb fails on a
+                    working directory containing a space;
+                  * makes makeblastdb build version-4 databases (no LMDB index:
+                    on Windows each LMDB file is allocated at its full map size).
+                With RUN_HOOK left at None behaviour is identical to upstream.
+
+2. db/fetch.py - _get_via_tool() (the curl/wget fallback used for VFDB) runs
+                with stdin detached and, on Windows, CREATE_NO_WINDOW, so no
+                console window flashes during a database download.
+
+3. typing/organisms/registry.py - names_a_species() and one condition in
+                select(): the MLST scheme chooses an organism module only when
+                the species call does not name a species. HYDRA-Win's clinical
+                Mash sketch (hydra_win/data/clinical_species.msh) names species
+                that share a scheme with a neighbour - N. gonorrhoeae and
+                N. lactamica the "neisseria" scheme of N. meningitidis,
+                S. argenteus the "saureus" scheme - and without this a named
+                gonococcus would get the meningococcal module. A call that
+                names only a genus, a complex or a clade ("Neisseria sp.",
+                "Escherichia cryptic-clade-1") still falls back to the scheme.
+
+4. typing/species.py - for species only a sketch can name:
+                  * genus_level() and a branch in identify(): a scheme that
+                    names only a genus or a group in it ("neisseria",
+                    "Campylobacter jejuni/coli", "Burkholderia cepacia
+                    complex") takes the species from a sketch in the same
+                    genus at the species distance (0.05). Upstream's rule for
+                    a scheme that names a species is unchanged: only a sketch
+                    closer than 0.02 replaces it;
+                  * organism_for_name() gives N. gonorrhoeae and
+                    N. meningitidis their AMRFinderPlus taxgroups (their
+                    scheme is genus-level, so the scheme table cannot), and
+                    every member of the B. cepacia complex (BCC_SPECIES)
+                    AMRFinderPlus's Burkholderia_cepacia taxgroup, not only
+                    B. cepacia itself.
+                tests/test_species.py pins each of these.
+5. engines/families.py (new), engines/protein.py, records.py and
+   typing/lineage.py - the AMRFinderPlus protein search applies
+   AMRFinderPlus's own rule (amr_report.cpp, BlastAlignment::finish and
+   getGeneSymbol) instead of one 90% identity for every protein:
+                  * each gene family's curated identity from fam.tsv (826
+                    families in 2026-10-29.1, from 50% to 99%), walking up
+                    the family hierarchy when a hit fails its own family's,
+                    90% where NCBI curates none; an explicit
+                    --protein-min-identity replaces them all, as amrfinder -i
+                    does;
+                  * an allele name only on an exact match, otherwise the
+                    family's symbol and name (blaKPC, not blaKPC-2 at 99.7%;
+                    fosA, not the node id fosA5_fam), with the closest allele
+                    kept in Hit.closest and in the note;
+                  * a hit assigned to a family NCBI marks non-reportable is
+                    not reported (Salmonella's chromosomal aac(6')-Iy);
+                  * Hit.rule_identity records the identity the passing rule
+                    required, and lineage scores ESBLs by Hit.closest, so the
+                    resistance score is unchanged by the renaming.
+                  * as AMRFinderPlus does: a TTG/GTG/... start codon aligned to
+                    the reference's methionine counts as identical (blastx
+                    reads it as L or V, so exact alleles came out at 99.4%);
+                    a stop codon before the reference's own '*' makes the call
+                    INTERNAL_STOP; a fusion protein is named by all its parts
+                    (aac(6')-Ie/aph(2'')-Ia) and a partial hit to one is not
+                    reported.
+                tests/test_families.py pins each of these;
+                tools/compare_amrfinder.py measures the result against
+                amrfinder itself (docs/amrfinder_comparison.md).
+6. engines/blast.py - merge_hsps() joins two HSPs only when at most
+   MAX_HSP_GAP (60 bp) of query lies between them. Upstream joined them up to
+   about twice the reference length plus 5 kb apart, so the two pieces of a
+   blaZ split by a 5.5 kb insertion became one "complete" blaZ, and the
+   aac(6')-Ie/aph(2'')-Ia gene that was the insertion was filed as a duplicate
+   of it. Now the larger piece is reported, as partial, which is what
+   AMRFinderPlus reports. Both gene searches (nucl.py, protein.py) use it.
+                tests/test_merging.py pins it.
+
+7. config.py, engines/nucl.py, engines/families.py, engines/protein.py - what
+   the settings page needs; with every setting Automatic nothing changes:
+                  * Thresholds.per_database gives a single nucleotide database
+                    its own identity and coverage cut-off, over both the
+                    global value and the database's default;
+                  * Thresholds.protein_identity_cap lowers the curated family
+                    cut-offs that are above it and leaves the others, so a gene
+                    below the user's counting rule is still found and can be
+                    listed to check;
+                  * a mutation identity below 10% no longer hands blastn a
+                    negative -perc_identity.
+                tests/test_settings.py pins each of these.
+
+8. db/manager.py - strips the stop codon from each AMRProt sequence at import.
+                All 10160 of them end with "*", so the stored length - which is
+                what every protein coverage is divided by - was the protein
+                length plus one. Checked against the saved amrfinder runs:
+                tet(A) 399 not 400, blaTEM-1 286 not 287, aph(3')-Ia 271 not
+                272, and the coverages then agree residue for residue (tet(A)
+                297/399 = 74.44%, aadA1 203/263 = 77.19%). The bias was under a
+                percentage point on most references but over 0.5 pp on 765 of
+                them, enough to read 90% of a short reference as PARTIAL where
+                AMRFinderPlus reads COMPLETE. It is also the whole of the
+                documented tet(M) 78.4-vs-78.6 disagreement and part of catB3's.
+                _lof_reference_fasta already stripped it for the same reason.
+                NOTE: an existing install keeps the old lengths. The Windows
+                application repairs them when it starts a run; the hydra command
+                says so and leaves the change to "hydra db update protein".
+
+9. typing/lineage.py  - a genus with no published virulence rule is reported as
+                      not scored, instead of being scored on how many of
+                      Kleborate's loci it has. VIRULENCE_LOCI is Kleborate's
+                      siderophore set (yersiniabactin, colibactin, aerobactin,
+                      salmochelin, rmpADC, rmpA2) and VIRULENCE_RULES covers
+                      only Klebsiella and Escherichia, so every other genus fell
+                      to a count of Klebsiella loci and came out 0. On a real
+                      Salmonella the Summary printed "Virulence score: 0"
+                      directly above "Virulence genes: 218", which reads as
+                      avirulent; iroB and iroC were both in that list, and the
+                      iro locus is salmochelin, one of the six being counted.
+                      virulence_score() now returns None with the basis "not
+                      scored: no published score for this species" when no rule
+                      covers the genus and none of the loci is reported, and
+                      excel._score_text renders None as "-". A score of 0 that a
+                      rule arrived at is untouched and still reads 0.
+
+10. typing/organisms/ - H2 is not called negative without its flanking control.
+    salmonella.py     _marker_state() returns "absent" both for a gene searched
+                      for and not found and for one never searched, so with an
+                      empty marker set fljB, fljA and hin all read absent and
+                      _call_h2_locus reported "H2 is genuinely negative",
+                      turning ordinary Typhimurium into monophasic 4,[5],12:i:-
+                      with full confidence. iroB flanks the region and the spec
+                      tags it h2_locus_flank for exactly this purpose; it was
+                      computed two lines above and never consulted, and the
+                      contig-edge guard cannot catch the case because it only
+                      inspects markers that exist. The negative now requires
+                      invA, the genus marker (STM2896), to be present; without
+                      it the call is "not determined".
+                      NOT the flanking iroB (STM2773), which was the first
+                      attempt: in the Spanish monophasic clone the IS26-mediated
+                      deletion runs from STM2758 through iroB itself, so
+                      requiring iroB reported a genuine monophasic isolate as
+                      undetermined. invA sits far outside the deletion hot-spot
+                      and answers the only question asked here - whether the
+                      marker search ran against a Salmonella at all. Note also
+                      that Prendergast2013, cited on this call, targets the
+                      fliB-fliA IS200 junction, fliC and fljB, not any flanking
+                      gene, so no flank here reimplements it.
+
+11. typing/organisms/ - PBP3 is not called wild type over positions it never
+    hinfluenzae.py    read. screen_proteins keeps one anchor per contig/protein
+                      pair, so when the recovered ORF differs in length from the
+                      reference only that HSP's alignment is walked, and
+                      substitutions() returns [] - indistinguishable from "no
+                      differences" - when it has neither equal lengths nor
+                      alignment strings. A genuine stage 3 PBP3 whose alignment
+                      stopped short of the 512-KTG region came out "stage 0,
+                      wild type ... the Rd KW20 reference sequence over every
+                      position the scheme uses", which _call_beta_lactam turns
+                      into BLNAS: a fabricated negative with explicit
+                      reassurance, in the call that decides therapy. The
+                      examined reference interval is now carried through, the
+                      unread scheme positions are reported in
+                      pbp3_positions_not_examined, and a no-substitution result
+                      that did not read 385/389/517/526/528 is "not determined".
+                      _call_beta_lactam's existing undetermined guard then keeps
+                      the category off BLNAS.
+
+12. typing/organisms/ - an unread Shiga-toxin result is not an absent toxin.
+    ecoli.py          A missing StxTyper database gives the stx scheme
+                      call="not determined", which left stx_positive False and
+                      sent an EHEC down the "eae present, bfpA absent, stx
+                      absent -> atypical EPEC" branch: the one pathotype
+                      defined by not producing Shiga toxin. The two states are
+                      now distinguished, and eae with the toxin result unread is
+                      "not determined", naming the database to install. A toxin
+                      looked for and not found still gives the EPEC call.
+
+13. typing/organisms/ - the insertion test accounts for the strand. The HSPs are
+    saureus.py        walked in reference order, so on the minus strand the
+                      contig coordinate runs backwards between them and abs()
+                      turned the gene's own length into an "insertion": the same
+                      gene read 1 bp on the plus strand and about 1478 bp on the
+                      minus, so the interrupted-gene note fired on roughly half
+                      of all assemblies, spa and blaR1 among them. A negative
+                      jump means the blocks overlap, which is not an insertion,
+                      so it falls below the running maximum instead of being
+                      made positive.
+
+14. typing/organisms/sagalactiae.py - _call_markers() decided CC17 from srr2
+                      alone and stated, in the CC17_marker field and again in a
+                      note, that "hvgA is not called by this module". hvgA is
+                      this panel's direct CC17 marker and has had a full spec
+                      with a measured identity gap for some time; the denials
+                      predate it and were never revisited. A report could grade
+                      hvgA intact at 100% identity over all 522 residues and
+                      deny having called it twice in the same output, and hvgA
+                      intact with srr2 absent read "argues against CC17" -
+                      inverted on the marker that identifies the hypervirulent
+                      neonatal-meningitis clone. The call now rests on hvgA
+                      when it is callable, with srr2 as the companion, and the
+                      honesty note appears only when hvgA genuinely is not
+                      callable.
+
+15. typing/organisms/saureus.py - _describe_lesion() translated the span BLAST
+                      aligned rather than the gene. An alignment routinely
+                      stops a base or two short of either end of a healthy
+                      gene, which starts the translation off the start codon
+                      and makes "not a multiple of three" meaningless: a
+                      281-residue blaZ identical to the reference, clipped by
+                      one base, was reported frameshifted - a dead
+                      penicillinase, so a penicillin-susceptible isolate. The
+                      gene's own boundaries are now recovered from the
+                      reference offsets before anything is translated, and a
+                      gene that runs off the end of its contig returns "not
+                      determined" instead of asserting a frameshift it cannot
+                      see. A true single-base deletion still reports as one.
+
+16. report/tables.py - _coverage_glyph() sampled the single base at each bin's
+                      left edge, so a gene covered 2-1500 of 1500 rendered
+                      ".==============": one missing base blanked the first
+                      hundred, and an alignment shorter than a bin that fell
+                      between two sampled positions vanished from the map. It
+                      now measures how much of each bin is covered, after
+                      merging overlapping spans. It also raised AttributeError
+                      on a hit whose coverage string is None.
+
+17. report/html.py - Jaccard distance between two all-zero rows is 0/0, so any
+                      cohort with two samples carrying no hits made pdist
+                      return NaN and linkage raise, and the whole heatmap fell
+                      back to prevalence ordering without a word. Two
+                      identically empty samples are identical: distance 0.
+
+18. report/html.py - the table sort read parseFloat, which stops at the first
+                      non-digit, so "24-001" and "24-002" both became 24 and
+                      compared equal - as did the ISO dates, locus names like
+                      23S_rRNA, and the "100/98" identity cells, none of which
+                      sorted at all. Only a value numeric end to end now sorts
+                      as a number; the rest sort as text, which already handles
+                      embedded digits. Rows are reattached through a fragment
+                      rather than one reflow each.
+
+19. engines/protein.py - the susceptible references are catalogued with
+                      element_subtype POINT - the installed AMRProt gives amrR
+                      exactly that - and the POINT filter ran before anything
+                      was appended to per_sample. _call_susceptible reads
+                      per_sample, so it was handed nothing at all and the
+                      entire SUSCEPTIBLEX path was dead: a mosaic PBP, or an
+                      mgrB diverged far enough for resistance to depend on it,
+                      was never called. They are now diverted into their own
+                      list before that filter and reported only by divergence,
+                      which keeps them out of the acquired-gene list as before.
+
+20. engines/protein.py - an exact allele call tested identity and coverage and
+                      nothing else, while merge_hsps groups HSPs by (query,
+                      subject, strand) rather than by reading frame. A gene
+                      carrying a frameshift splits into two blastx HSPs that
+                      are each 100% identical and together cover the reference
+                      end to end, so the merged hit reported identity 100.0,
+                      coverage 100.0 and n_hsps 2 - and was reported EXACTX /
+                      COMPLETE under the exact allele name. For blaKPC-2 that
+                      is an identical-to-reference carbapenemase that does not
+                      work. An exact call now requires one ungapped block,
+                      which a genuine exact match always is, and a hit that
+                      arrived in several blocks says so in its note.
+
+21. engines/protein.py - _loss_of_function() asked whether ANY contig of the
+                      sample carried a reading-frame change for the gene (the
+                      contig was destructured and discarded), so a broken
+                      remnant on a plasmid condemned an intact chromosomal
+                      copy. frameshifted() also read hsp.qstart, which is
+                      chunk-local: build_query_batch steps 280,000 bp and
+                      280000 % 3 == 1, so one ORF reports one frame from one
+                      chunk and another from the next - an intact mgrB at
+                      contig position 285,000 reads frame 3 in chunk 0 and
+                      frame 2 in chunk 1. It compared opposite strands as one
+                      broken ORF, and counted a short repeat shadow contained
+                      inside a real alignment as a second piece of the gene.
+                      Every locus here is chromosomal, so a chromosome-scale
+                      contig is the normal case, and each of these reports a
+                      loss of function that did not happen: false colistin or
+                      carbapenem resistance. Frames are now read from true
+                      contig coordinates, both HSPs must share a strand and
+                      neither may contain the other, and only the locus the
+                      reported hit sits at is examined.
+
+Patches 3 to 6 and 8 belong upstream: 3 and 4 are needed by any Hydra that has
+more than Kleborate's sketch, and 5, 6 and 8 by any Hydra that reports
+AMRFinderPlus or gene calls, on Linux too.
+
+The mutation detail that v0.3.0 carried as a local patch is upstream code on
+the vendored branch (pull request #2), with the identical engine, and
+tools/compare_upstream.py still checks the workbooks against it.
+
+What the vendored branch adds beyond main (pull request #3):
+
+  typing/organisms/   eight organism typing modules - S. aureus, S. pyogenes,
+                      S. agalactiae, S. pneumoniae, H. influenzae,
+                      N. meningitidis, Salmonella, E. coli/Shigella - each with
+                      its own fetch() that installs its data under
+                      <db>/organisms/<key>/, its tests and its documented
+                      method and bibliography (upstream docs/typing/).
+
+  typing/organisms/registry.py
+                      selects the modules for a sample from the species call,
+                      or from the MLST scheme when there is no species call;
+                      gives every scheme a readable heading; records in
+                      DB_LAYOUT which files on disk belong to which declared
+                      database, which is what lets this build ship part of a
+                      module's data and download the rest (see
+                      hydra_win/databases.py, ORGANISM_ROUTES).
+
+  records.py          TypingResult gains title (readable heading), organism
+                      (which module made the call) and the evidence() /
+                      as_detail_row() helpers. Additive: no existing field
+                      changed.
+
+  pipeline.py         runs the organism modules for every assembly, gated by
+                      the existing typing option, and records against the
+                      sample why a module was skipped.
+
+  engines/blast.py    safe_threads(): a translated search runs single-threaded,
+                      because BLAST+ 2.16.0 segfaults on a no-hit
+                      blastx/tblastn when -max_target_seqs is combined with
+                      -num_threads > 1. That is the same BLAST+ 2.16.0 this zip
+                      ships, so the fix matters here as much as on Linux.
+
+  report/, db/        the typing evidence reaches the TSV and HTML output, and
+                      hydra db download typing-<key> installs a module's data.
+                      HYDRA-Win does not import report/, and installs the
+                      organism data through hydra_win/databases.py instead, but
+                      both are kept so the copy stays diffable against upstream.
+
+What this re-vendor brought in (the five decisions of v0.5.0):
+
+  engines/lesions.py  disclose_contig_end(): a gene cut by a contig end is
+  records.py          still reported, and the row now says so in its own
+  typing/lineage.py   columns - element_subtype DISRUPTION_AT_CONTIG_END and
+                      resolution CONTIG_END, both named in records.py - with the
+                      note leading on it and the resistance field no longer
+                      asserting a loss of function that was never established.
+                      resistance_score() ignores such a row, so an unassessable
+                      lesion is not counted as resistance that is present.
+                      hydra_win/excel.py styles these rows with
+                      NOT_CONFIRMED_FONT wherever a reader meets a single cell.
+
+  engines/protein.py  pmrB (K. pneumoniae complex, colistin) and acrR
+                      (Escherichia, multidrug) added to LOSS_OF_FUNCTION, which
+                      is what makes Hydra report HS11286's pmrB_A21DfsTer16
+                      (Kleborate's pmrB:p.Gly20fs) and EC958's acrR_F180LfsTer3
+                      (AMRFinderPlus's own symbol). tools/ci.py asserts both.
+
+  db/fetch.py         verify_pubmlst_is_pre_2025(), pubmlst_access_note() and
+  db/registry.py      write_pubmlst_provenance(), plus PUBMLST_TERMS quoted once.
+                      This is what lets the PubMLST snapshot be bundled: the
+                      terms permit redistributing data submitted on or before
+                      2024-12-31, an anonymous client can see nothing else, and
+                      the build now asks the server to confirm it rather than
+                      taking it on trust. tools/ci.py check_pubmlst_bundle()
+                      fails the build if the confirmation is missing.
+
+  typing/organisms/   the meningococcal and H. influenzae PubMLST data is
+    nmeningitidis.py  recorded as redistributable, so hydra_win/databases.py
+    hinfluenzae.py    ships it; a disrupted capsule is called
+    _hinf_nmen_common "B (capsule gene disrupted)" rather than a bare NG, and
+    registry.py       the same wording is shared with the H. influenzae module;
+                      rank_serogroups() separates W from Y on the sequence
+                      instead of on the serogroup's name; and
+                      DB_SHARED_WITH_PUBMLST names the per-module allele sets
+                      the bundled pubmlst database replaces, which is what
+                      hydra_win/databases.py shared_pubmlst_copies() reads so
+                      the zip carries one copy and not five.
+
+Upstream modules HYDRA-Win does not import (cli.py, report/, engines/reads.py's
+read-mapping code paths) are kept for the same reason; the read engine imports
+pysam lazily and is never called on the assembly path.

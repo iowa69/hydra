@@ -1,0 +1,172 @@
+name: release build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+# One build at a time. The database build now downloads about 1200 PubMLST
+# files, and two builds doing that at once from the same egress addresses draw
+# HTTP 429: the fetcher backs off, but a scheme that still comes back
+# incomplete is dropped, and then the bundle check fails for a reason that has
+# nothing to do with the commit. A tag build is never cancelled - that one
+# publishes the release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: python -m pip install -r packaging/requirements-build.txt
+
+      - name: Unit tests
+        # The application's tests. The engine's own tests need pandas and pysam,
+        # which the Windows build leaves out; ci.yml runs those on Linux.
+        run: >-
+          python -m pytest -q tests/test_app.py tests/test_calls.py tests/test_databases.py
+          tests/test_excel.py tests/test_families.py tests/test_gui.py tests/test_harmonised.py
+          tests/test_inputs.py tests/test_lesions.py tests/test_mashlite.py tests/test_merging.py
+          tests/test_organism_typing.py tests/test_paths.py tests/test_report.py
+          tests/test_settings.py tests/test_species.py tests/test_versions.py
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          version=$(python -c "import sys; sys.path.insert(0, 'src'); import hydra_win; print(hydra_win.__version__)")
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$version" ]]; then
+            echo "tag ${GITHUB_REF#refs/tags/} does not match version $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "zip=HYDRA-Win-v$version-windows-x64.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Build HYDRA-Win.exe (PyInstaller, one folder, windowed)
+        run: python -m PyInstaller packaging/hydra-win.spec --noconfirm --clean
+
+      - name: Bundle NCBI BLAST+
+        run: python tools/ci.py blast dist/HYDRA-Win
+
+      - name: Build the redistributable databases with the packaged exe
+        run: python tools/ci.py build-db dist/HYDRA-Win
+
+      - name: Zip
+        run: python tools/ci.py package dist/HYDRA-Win "release/${{ steps.version.outputs.zip }}"
+
+      - name: Smoke test the packaged exe (first launch, --cli, --cumulative, custom thresholds)
+        run: python tools/ci.py smoke "release/${{ steps.version.outputs.zip }}" "${{ runner.temp }}/smoke"
+
+      - name: Laptop-sized screen (1366x768) for the window test
+        run: python tools/ci.py display 1366 768
+
+      - name: Run an analysis from the window (drives the widgets, screenshots each step)
+        run: python tools/ci.py gui-smoke "${{ runner.temp }}/smoke"
+
+      - name: Upload smoke-test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test
+          path: |
+            ${{ runner.temp }}/smoke/smoke-results
+            ${{ runner.temp }}/smoke/results custom
+            ${{ runner.temp }}/smoke/results offline
+            ${{ runner.temp }}/smoke/results offline saureus
+            ${{ runner.temp }}/smoke/gui results ä
+            ${{ runner.temp }}/smoke/*.log
+            ${{ runner.temp }}/smoke/*.txt
+            ${{ runner.temp }}/smoke/*.json
+            dist/build-db.log
+            dist/db-status.json
+          if-no-files-found: warn
+
+      - name: Upload window screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-screenshots
+          path: ${{ runner.temp }}/smoke/gui-screenshots/*.png
+          if-no-files-found: warn
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: hydra-win-zip
+          path: release/${{ steps.version.outputs.zip }}
+          compression-level: 0
+
+  package:
+    name: hydra command (wheel and source)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          python -m pip install build
+          python -m build --outdir release
+      - name: Install the wheel somewhere clean and run it
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install release/*.whl
+          cd "$RUNNER_TEMP"
+          version=$(clean/bin/hydra --version)
+          echo "$version"
+          clean/bin/hydra run --help > /dev/null
+          expected=$(sed -n 's/^version = "\(.*\)"/\1/p' "$GITHUB_WORKSPACE/pyproject.toml")
+          grep -qF "$expected" <<< "$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hydra-packages
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    needs: [windows, package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: hydra-win-zip
+          path: windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: hydra-packages
+          path: release
+      - name: Publish one release with every download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The zip's name carries no version, so the README button can link to
+          # releases/latest/download/HYDRA-Win-windows-x64.zip for ever. Its
+          # version was checked against the tag when it was built.
+          mv windows/*.zip release/HYDRA-Win-windows-x64.zip
+          version="${GITHUB_REF_NAME#v}"
+          test -f "release/hydra_amr-$version-py3-none-any.whl"
+          test -f "release/hydra_amr-$version.tar.gz"
+          (cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "Hydra $version" --notes-file packaging/RELEASE_NOTES.md

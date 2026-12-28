@@ -22,8 +22,9 @@ SOFTWARE.
 
 --------------------------------------------------------------------------------
 
-Hydra does not redistribute third-party sequence databases. Each database it
-installs remains under its own licence and must be cited separately:
+The Python and conda packages contain no third-party sequence database. The
+Windows zip does: what it carries, and under which terms, is in db/DATABASES.txt
+and db/licences/ inside it. Each database Hydra installs remains under its own licence and must be cited separately:
 
   NCBI AMRFinderPlus  public domain   Feldgarden et al. 2021, Sci Rep 11:12728
   CARD                academic use    Alcock et al. 2023, Nucleic Acids Res 51:D690
@@ -36,3 +37,10 @@ installs remains under its own licence and must be cited separately:
   Kleborate schemes   GPL-3.0         Lam et al. 2021, Nat Commun 12:4188
 
 Run `hydra db info NAME` for the source and licence of any installed database.
+
+--------------------------------------------------------------------------------
+
+The Windows zip also bundles NCBI BLAST+ (public domain, blast/LICENSE), the
+Microsoft Visual C++ runtime DLLs BLAST+ needs (redistributable under the Visual
+Studio licence), and the Python runtime and libraries packed by PyInstaller (each
+under its own licence).

@@ -527,6 +527,11 @@ def cmd_run(args) -> int:
     config = _build_config(args, store_dir)
     databases = _resolve_databases(args, store)
     formats = _resolve_formats(args)
+    if args.protein is not False and store.protein_lengths_are_stale():
+        # Said, not repaired: a database never changes underneath a study.
+        LOG.warning("the protein database was installed by an older Hydra, so protein "
+                    "coverages read up to a few percent low; 'hydra db update protein' "
+                    "fixes this")
 
     # Argument-only checks come first: they need nothing but the command line, so
     # failing them here reports the mistake before any startup noise.
