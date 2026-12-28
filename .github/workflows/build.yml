@@ -8,12 +8,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-# One build at a time. The database build now downloads about 1200 PubMLST
-# files, and two builds doing that at once from the same egress addresses draw
-# HTTP 429: the fetcher backs off, but a scheme that still comes back
-# incomplete is dropped, and then the bundle check fails for a reason that has
-# nothing to do with the commit. A tag build is never cancelled - that one
-# publishes the release.
+# One build at a time per branch or tag; let the build of main finish before
+# pushing a tag. The database build downloads about 1200 PubMLST files, and two
+# builds doing that at once from the same egress addresses draw HTTP 429: the
+# fetcher backs off, but drops a scheme that still comes back incomplete, and
+# the bundle check then fails for a reason that has nothing to do with the
+# commit. A tag build is never cancelled - that one publishes the release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -41,7 +41,7 @@ jobs:
         # The application's tests. The engine's own tests need pandas and pysam,
         # which the Windows build leaves out; ci.yml runs those on Linux.
         run: >-
-          python -m pytest -q tests/test_app.py tests/test_calls.py tests/test_databases.py
+          python -m pytest -q -rs tests/test_app.py tests/test_calls.py tests/test_databases.py
           tests/test_excel.py tests/test_families.py tests/test_gui.py tests/test_harmonised.py
           tests/test_inputs.py tests/test_lesions.py tests/test_mashlite.py tests/test_merging.py
           tests/test_organism_typing.py tests/test_paths.py tests/test_report.py
