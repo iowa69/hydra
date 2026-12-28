@@ -40,6 +40,7 @@ import os
 import re
 import shutil
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -50,7 +51,7 @@ from hydra_amr.db.registry import DATABASES, spec_for
 from hydra_amr.typing.organisms import registry as organisms
 from hydra_amr.utils import HydraError
 
-from . import REPO_URL
+from . import REPO_URL, runtime
 
 LOG = logging.getLogger("hydra")
 
@@ -234,6 +235,83 @@ def version_text(name: str, entry: dict) -> str:
     return "; ".join(parts)
 
 
+#: Locked by the copy of the program that is changing the databases, apart from the
+#: start-up (runtime._seed), which has a lock of its own. Its date is the last sign
+#: of life of that copy.
+LOCK_FILE = ".install.lock"
+#: Seconds without one after which that copy is taken to be stuck. One download can
+#: last minutes on a slow line, and longer while a blocked site is tried again.
+STUCK = 600
+#: Seconds to wait for it where nothing on the screen can say why.
+SHORT_WAIT = 5
+WAITING = ("Waiting for another HYDRA-Win that is working on the databases. "
+           "If it is stuck, close it")
+BUSY = ("another HYDRA-Win is working on the databases; try again when it has finished, "
+        "or close it if it is stuck")
+
+
+class FolderUnavailable(HydraError):
+    """The database folder cannot be written to, by this account or at the moment. That
+    is not recorded as a failed download, which a run would not try again for hours."""
+
+
+@contextmanager
+def _alone(store: DatabaseStore, progress: ProgressFn | None = None, patient: bool = False):
+    """Keep other copies of the program from changing the databases meanwhile.
+
+    One that was waited for has usually done the work: what is missing must be looked
+    up inside. Not to be nested: the second lock would wait for the first.
+    """
+    try:
+        store.root.mkdir(parents=True, exist_ok=True)
+        handle = open(store.root / LOCK_FILE, "a+b")
+    except OSError as exc:
+        raise FolderUnavailable(f"cannot write to the database folder {store.root} "
+                                f"({exc.strerror or exc})") from exc
+    with handle:
+        started, told = time.monotonic(), False
+        while not runtime._try_lock(handle):
+            if not told:
+                LOG.info("another HYDRA-Win is working on the databases; waiting for it")
+                told = True
+            if time.monotonic() - started > SHORT_WAIT and not (patient and _is_alive(store)):
+                raise FolderUnavailable(BUSY)
+            if progress:  # every time: it is also how a run learns that the window was closed
+                progress(0.0, WAITING)
+            time.sleep(0.5)
+        _sign_of_life(store)
+        store.manifest(refresh=True)
+        try:
+            yield
+        finally:
+            shutil.rmtree(store.root / ".download", ignore_errors=True)
+
+
+def _sign_of_life(store: DatabaseStore) -> None:
+    now = time.time()
+    with suppress(OSError):
+        os.utime(store.root / LOCK_FILE, (now, now))
+
+
+def _is_alive(store: DatabaseStore) -> bool:
+    try:
+        return abs(time.time() - (store.root / LOCK_FILE).stat().st_mtime) < STUCK
+    except OSError:
+        return False
+
+
+def _staging(store: DatabaseStore) -> DatabaseStore:
+    """An empty store to build a database in, before it takes its place whole."""
+    # Whatever is there was left by a copy that was killed: this one has the lock.
+    shutil.rmtree(store.root / ".download", ignore_errors=True)
+    return DatabaseStore(store.root / ".download" / str(os.getpid()))
+
+
+def _record(store: DatabaseStore, name: str, **fields) -> None:
+    """store.record(), also while another copy is reading the manifest (Windows)."""
+    runtime._patiently(lambda: store.record(name, **fields))
+
+
 def missing(store: DatabaseStore, names: tuple[str, ...] = ALL) -> list[str]:
     return [name for name in names if not store.is_installed(name)]
 
@@ -311,6 +389,16 @@ def _typing_files(store: DatabaseStore, other: DatabaseStore, key: str) -> list[
     return list(dict.fromkeys(files))
 
 
+def _typing_parts(key: str, files: list[Path], root: Path) -> list[Path]:
+    """What to move to put *files* of module *key* in place: the folder of a set that
+    has one, which changes in one step, otherwise the file itself."""
+    entry = organisms.get(key)
+    folders = [entry.root(root) / pattern for patterns in entry.layout().values()
+               for pattern in patterns if pattern.endswith("/")]
+    return list(dict.fromkeys(next((folder for folder in folders if folder in path.parents), path)
+                              for path in files))
+
+
 def _is_present(store: DatabaseStore, name: str) -> bool:
     """Whether nothing of *name* is left to import. Organism typing data is judged
     by its files: what the zip carries of it has no manifest entry."""
@@ -353,9 +441,12 @@ def _copy_database(store: DatabaseStore, other: DatabaseStore, name: str, entry:
         lacking = _lacking(staging, name, entry) if key is None else ""
         if lacking:
             raise HydraError(f"the copy is incomplete, without {lacking}")
-        for path in relative:
-            (store.root / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(staging / path, store.root / path)
+        if key is None:
+            parts = [entry["path"]] + (["mutation"] if name == "protein" else [])
+        else:
+            parts = [path.relative_to(other.root)
+                     for path in _typing_parts(key, files, organism_root(other))]
+        runtime._swap_in([(staging / part, store.root / part) for part in parts])
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return True
@@ -364,10 +455,10 @@ def _copy_database(store: DatabaseStore, other: DatabaseStore, name: str, entry:
 def _record_copy(store: DatabaseStore, name: str, entry: dict) -> None:
     """store.record(), but keeping the date the data was retrieved: the workbooks
     state it, and it identifies a copy whose source gives no version."""
-    store.record(name, **entry)
+    _record(store, name, **entry)
     if entry.get("installed"):
         store.manifest()["databases"][name]["installed"] = entry["installed"]
-        store._save_manifest()
+        runtime._patiently(store._save_manifest)
 
 
 def adopt(store: DatabaseStore, names, sources,
@@ -382,9 +473,22 @@ def adopt(store: DatabaseStore, names, sources,
     module, part zip and part download, only the sets missing here are copied:
     an old copy never replaces what a newer zip brought. *problems* receives
     name -> reason for what a source has but could not be copied.
+
+    While another copy of the program is at work, nothing is copied: it looks in the
+    same places, and install() waits for it.
     """
+    if not any(os.path.exists(Path(root) / "manifest.json") for root in sources):
+        return []
+    try:
+        with _alone(store):
+            return _adopt(store, names, sources, {} if problems is None else problems)
+    except FolderUnavailable as exc:
+        LOG.info("databases of an earlier version are not reused now: %s", exc)
+        return []
+
+
+def _adopt(store: DatabaseStore, names, sources, problems: dict[str, str]) -> list[str]:
     adopted: list[str] = []
-    problems = {} if problems is None else problems
     for root in sources:
         root = Path(root)
         try:
@@ -497,11 +601,22 @@ def import_folder(store: DatabaseStore, folder: Path | str,
     # manifest under typing-<key>, with its own path under organisms/.
     names = tuple(names) + tuple(name for name in organism_db_names()
                                  if name not in names)
+    if all(_is_present(store, name) for name in names):
+        return [], "every database is already installed"
+    try:
+        with _alone(store):
+            return _import(store, folder, roots, names)
+    except FolderUnavailable as exc:
+        return [], str(exc)
+
+
+def _import(store: DatabaseStore, folder: Path | str, roots: list[Path],
+            names: tuple[str, ...]) -> tuple[list[str], str]:
     wanted = [name for name in names if not _is_present(store, name)]
     if not wanted:
         return [], "every database is already installed"
     problems: dict[str, str] = {}
-    imported = adopt(store, wanted, roots, problems)
+    imported = _adopt(store, wanted, roots, problems)
     for name in imported:
         if _is_present(store, name):
             record_outcome(store, name, None)
@@ -549,31 +664,62 @@ def _ncbi_version(store: DatabaseStore) -> str:
         target.unlink(missing_ok=True)
 
 
+def _download(store: DatabaseStore, name: str) -> None:
+    """Download and import *name*, and swap it in whole: neither a run nor the next
+    start ever finds a part of a database where a database belongs."""
+    staged = _staging(store)
+    if name != "protein":  # the importers copy the drug classes from that one
+        staged._class_lookup_cache = store._class_lookup()
+    if name in ABRICATE_ONLY:
+        _download_abricate(staged, name)
+    else:
+        staged.download(name, force=True)
+    # The staging path recorded upstream is a scratch directory; the
+    # source worth recording is where the data came from.
+    fields = {**staged.installed()[name], "source": source_url(name)}
+    if name in ("protein", "ncbi"):
+        fields["version"] = _ncbi_version(staged) or fields.get("version", "")
+    parts = [fields["path"]] + (["mutation"] if name == "protein" else [])
+    runtime._swap_in([(staged.root / part, store.root / part) for part in parts])
+    _record(store, name, **fields)
+    if name == "protein":
+        store._class_lookup_cache = None
+
+
 def install(store: DatabaseStore, names: list[str], progress: ProgressFn | None = None,
-            stop_on_error: bool = False) -> dict[str, str]:
-    """Download and import *names* in order. Returns name -> reason for failures."""
+            stop_on_error: bool = False, force: bool = False) -> dict[str, str]:
+    """Download and import *names* in order. Returns name -> reason for failures.
+
+    What is installed already, by another copy of the program for example, is left
+    alone unless *force* is given.
+    """
     from . import netfetch  # noqa: PLC0415
 
     netfetch.install()
     _pin_kleborate()
     order = [name for name in ALL if name in names] + [n for n in names if n not in ALL]
+    try:
+        with _alone(store, progress, patient=True):
+            order = [name for name in order if force or not store.is_installed(name)]
+            return _install(store, order, progress, stop_on_error)
+    except FolderUnavailable as exc:
+        LOG.error("could not install %s: %s", ", ".join(order), exc)
+        if stop_on_error:
+            raise
+        return dict.fromkeys(order, str(exc))
+
+
+def _install(store: DatabaseStore, order: list[str], progress: ProgressFn | None,
+             stop_on_error: bool) -> dict[str, str]:
     errors: dict[str, str] = {}
     for index, name in enumerate(order):
         if progress:
             progress(index / max(1, len(order)), f"Downloading {name} ({index + 1}/{len(order)})")
         LOG.info("downloading database %s from %s", name, source_url(name))
         started = time.time()
+        _sign_of_life(store)
         try:
-            if name in ABRICATE_ONLY:
-                _download_abricate(store, name)
-            else:
-                store.download(name, force=True)
-            # The staging path recorded upstream is a scratch directory; the
-            # source worth recording is where the data came from.
-            extra = {}
-            if name in ("protein", "ncbi"):
-                extra["version"] = _ncbi_version(store)
-            store.record(name, source=source_url(name), **{k: v for k, v in extra.items() if v})
+            _download(store, name)
             record_outcome(store, name, None)
             LOG.info("installed %s in %.0fs", name, time.time() - started)
         except Exception as exc:  # noqa: BLE001 - one source must not sink the rest
@@ -583,13 +729,11 @@ def install(store: DatabaseStore, names: list[str], progress: ProgressFn | None 
             LOG.error("could not install %s from %s: %s", name, source_url(name), errors[name])
             LOG.debug("details: %s", exc)
             record_outcome(store, name, errors[name])
-            shutil.rmtree(store.root / ".download" / name, ignore_errors=True)
             if stop_on_error:
                 raise
     if progress:
         progress(1.0, "Databases ready" if not errors else
                  f"{len(errors)} database(s) could not be downloaded")
-    shutil.rmtree(store.root / ".download", ignore_errors=True)
     _refresh_notice(store)
     return errors
 
@@ -608,7 +752,7 @@ def build_bundle(db_root: Path, names: tuple[str, ...] = BUNDLED) -> Path:
     # replaced by an older copy: the build fails if a source stays down.
     pending = list(names)
     for attempt in range(3):
-        errors = install(store, pending)
+        errors = install(store, pending, force=True)
         pending = [name for name in pending if name in errors]
         if not pending:
             break
@@ -618,7 +762,8 @@ def build_bundle(db_root: Path, names: tuple[str, ...] = BUNDLED) -> Path:
         raise HydraError(f"could not build the bundled databases {', '.join(pending)}: "
                          + "; ".join(f"{n}: {load_failures(store).get(n, {}).get('reason')}"
                                      for n in pending))
-    (db_root / STATUS_FILE).unlink(missing_ok=True)
+    for name in (STATUS_FILE, LOCK_FILE):
+        (db_root / name).unlink(missing_ok=True)
 
     licences = db_root / "licences"
     licences.mkdir(parents=True, exist_ok=True)
@@ -961,27 +1106,39 @@ def _remove_remains(store: DatabaseStore, key: str) -> bool:
 
 
 def _fetch_missing(store: DatabaseStore, key: str) -> None:
-    """Download the typing sets module *key* lacks, and check that they are data."""
+    """Download the typing sets module *key* lacks, and check that they are data.
+
+    They are built in a copy of the module's folder and moved over whole: a capsule
+    set without its BLAST index stops every other call of the module.
+    """
     from .netfetch import DownloadError  # noqa: PLC0415
 
-    entry, root = organisms.get(key), organism_root(store)
+    entry, staged = organisms.get(key), _staging(store)
+    here, root = entry.root(organism_root(store)), organism_root(staged)
     lacks = _missing_sets(store, key)
     _remove_remains(store, key)
-    if lacks:
-        # With its completion stamp there, fetch() would do nothing.
-        for stamp in entry.stamp_files(root):
-            stamp.unlink()
+    if here.is_dir():
+        shutil.copytree(here, entry.root(root))
+    # With its completion stamp there, fetch() would do nothing.
+    for stamp in entry.stamp_files(root):
+        stamp.unlink()
     failure: Exception | None = None
     try:
         if lacks == ["cap"]:
             # This module's fetch() does not look at what is there: it would ask
             # two more servers for what the zip has brought.
+            entry.root(root).mkdir(parents=True, exist_ok=True)
             entry.module._fetch_cap(entry.root(root))
         else:
             entry.fetch(root)
     except Exception as exc:  # noqa: BLE001 - raised below, if anything is missing
         failure = exc
-    left = _missing_sets(store, key)
+    left = _missing_sets(staged, key)
+    files = [path for name in lacks if name not in left for path in entry.files_for(name, root)]
+    if not left:
+        files += entry.provenance_files(root)
+    runtime._swap_in([(part, here / part.relative_to(entry.root(root)))
+                      for part in _typing_parts(key, files, root)])
     if not left:
         if failure:
             LOG.warning("%s typing data is complete; asking again for what the zip holds "
@@ -991,7 +1148,7 @@ def _fetch_missing(store: DatabaseStore, key: str) -> None:
     # which are not kept: if they all arrived and nothing was written, they had none.
     no_genes = ("cap" in left and not entry.files_for("cap", root)
                 and isinstance(failure, HydraError) and not isinstance(failure, DownloadError))
-    if _remove_remains(store, key) or no_genes:
+    if _remove_remains(staged, key) or no_genes:
         raise HydraError("a web page arrived instead of the data; a web filter on this "
                          "network probably blocks the site")
     raise failure or HydraError(f"nothing arrived for {', '.join(left)}")
@@ -1003,10 +1160,19 @@ def install_organisms(store: DatabaseStore, keys: list[str],
     from . import netfetch  # noqa: PLC0415
 
     netfetch.install()
-    root = organism_root(store)
-    root.mkdir(parents=True, exist_ok=True)
-    errors: dict[str, str] = {}
     ordered = [r.key for r in ORGANISM_ROUTES if r.key in keys]
+    try:
+        with _alone(store, progress, patient=True):
+            ordered = [key for key in ordered if _missing_sets(store, key)]
+            return _install_organisms(store, ordered, progress)
+    except FolderUnavailable as exc:
+        LOG.error("could not install the typing data of %s: %s", ", ".join(ordered), exc)
+        return dict.fromkeys(ordered, str(exc))
+
+
+def _install_organisms(store: DatabaseStore, ordered: list[str],
+                       progress: ProgressFn | None) -> dict[str, str]:
+    errors: dict[str, str] = {}
     for index, key in enumerate(ordered):
         entry = organisms.get(key)
         if progress:
@@ -1014,11 +1180,12 @@ def install_organisms(store: DatabaseStore, keys: list[str],
                      f"Downloading {entry.title} typing data "
                      f"({index + 1}/{len(ordered)})")
         started = time.time()
+        _sign_of_life(store)
         try:
             _fetch_missing(store, key)
             # What store.install_organism() records after a fetch() of everything.
-            store.record(
-                f"typing-{key}", kind="organism", path=f"{organisms.DB_SUBDIR}/{key}",
+            _record(
+                store, f"typing-{key}", kind="organism", path=f"{organisms.DB_SUBDIR}/{key}",
                 version="; ".join(f"{db.name}: {db.version}" for db in entry.databases),
                 source="; ".join(f"{db.name}: {db.source}" for db in entry.databases),
                 licence=" | ".join(f"{db.name}: {db.licence}" for db in entry.databases),

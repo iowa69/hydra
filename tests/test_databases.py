@@ -100,13 +100,13 @@ def test_failures_are_reported_with_their_real_reason(cause, expected):
 def test_install_records_why_a_database_failed(tmp_path, monkeypatch):
     store = DatabaseStore(tmp_path / "db")
 
-    def unreachable(name, force=False):
+    def unreachable(self, name, force=False):
         try:
             raise urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
         except urllib.error.URLError as exc:
             raise HydraError("could not download https://card.mcmaster.ca/latest/data") from exc
 
-    monkeypatch.setattr(store, "download", unreachable)
+    monkeypatch.setattr(DatabaseStore, "download", unreachable)
     errors = databases.install(store, ["card"])
     assert "could not be resolved" in errors["card"]
     row = next(r for r in databases.status(store) if r["name"] == "card")
