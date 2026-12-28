@@ -23,7 +23,8 @@ def attach_console() -> None:
 
     When the parent redirected our output (CI, scripts) the inherited handles
     already work. When started from cmd.exe or PowerShell they do not, so
-    attach to the parent's console instead.
+    attach to the parent's console instead. A stream that was redirected on
+    its own (``> status.json``) is left alone.
     """
     if os.name != "nt" or (sys.stdout is not None and sys.stderr is not None):
         return
@@ -31,10 +32,24 @@ def attach_console() -> None:
         import ctypes  # noqa: PLC0415
 
         if ctypes.windll.kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
-            sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)  # noqa: SIM115
-            sys.stderr = sys.stdout
+            console = open("CONOUT$", "w", encoding="utf-8", buffering=1)  # noqa: SIM115
+            if sys.stdout is None:
+                sys.stdout = console
+            if sys.stderr is None:
+                sys.stderr = console
     except Exception:  # noqa: BLE001 - output is a convenience, never a requirement
         pass
+
+
+def _printable_stdout() -> None:
+    """Never let a genome name stop the result table.
+
+    Run from source on Windows, a redirected stdout has the ANSI code page and
+    raises on any other character. The packaged exe always writes UTF-8.
+    """
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding=None if sys.stdout.isatty() else "utf-8",
+                               errors="backslashreplace")
 
 
 def setup_logging(verbose: bool, extra_log: Path | None) -> None:
@@ -42,19 +57,23 @@ def setup_logging(verbose: bool, extra_log: Path | None) -> None:
     LOG.propagate = False
     formatter = logging.Formatter("[%(asctime)s] %(levelname)s %(message)s", "%H:%M:%S")
     LOG.handlers[:] = []
-    if sys.stderr is not None:
-        handler = logging.StreamHandler(sys.stderr)
+
+    def add(handler: logging.Handler) -> None:
         handler.setFormatter(formatter)
         handler.setLevel(logging.DEBUG if verbose else logging.INFO)
-        # Download progress is chatty at DEBUG; keep it out of the console.
+        # Download progress is chatty at DEBUG; keep it out.
         handler.addFilter(lambda r: r.levelno > logging.DEBUG or not r.getMessage().endswith("%"))
         LOG.addHandler(handler)
+
+    if sys.stderr is not None:
+        add(logging.StreamHandler(sys.stderr))
     if extra_log is not None:
-        extra_log.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(extra_log, mode="a", encoding="utf-8")
-        file_handler.setFormatter(formatter)
-        file_handler.setLevel(logging.INFO)
-        LOG.addHandler(file_handler)
+        try:
+            extra_log.parent.mkdir(parents=True, exist_ok=True)
+            add(logging.FileHandler(extra_log, mode="a", encoding="utf-8"))
+        except OSError as exc:
+            LOG.warning("cannot write the log file %s (%s); continuing without it",
+                        extra_log, exc.strerror or exc)
 
 
 def _arm_hang_dump(log_path: Path | None) -> None:
@@ -200,12 +219,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     attach_console()
+    _printable_stdout()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         setup_logging(args.verbose, args.log)
     except Exception:  # noqa: BLE001 - never let logging set-up hang a headless run
-        LOG.handlers[:] = [logging.NullHandler()]
+        LOG.handlers[:] = LOG.handlers or [logging.NullHandler()]
     _arm_hang_dump(args.log)
 
     if args.version:
@@ -267,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             settings = settings_from(args)
         except core.SettingsError as exc:
             parser.error(str(exc))
+        unreadable = core.scan_inputs(args.inputs).unreadable
         result = core.analyse(args.inputs, args.out, cumulative=args.cumulative,
                               offline=args.offline, keep_temp=args.keep_temp,
                               settings=settings)
@@ -274,13 +295,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}\t{path}")
         if result.cumulative:
             print(f"Cumulative_results\t{result.cumulative}")
+        # One genome has nothing to be compared with: said, but not a failure.
+        too_few = len(result.results) < 2
         if result.cumulative_error:
-            print(f"Cumulative_results\tFAILED: {result.cumulative_error}")
-        for name, error in result.failed.items():
+            print(f"Cumulative_results\t{'NOT WRITTEN' if too_few else 'FAILED'}: "
+                  f"{result.cumulative_error}")
+        for name, error in [*result.failed.items(), *result.workbook_errors.items()]:
             print(f"{name}\tFAILED: {error}")
+        # In a folder, and never planned as a genome: a script must hear of it too.
+        planned = {genome.path for genome in result.genomes}
+        unreadable = [path for path in unreadable if path not in planned]
+        for path in unreadable:
+            print(f"{path}\tFAILED: it cannot be read")
         for name, impact in result.missing_analyses.items():
             print(f"NOT PERFORMED\t{name}: {impact}")
-        return 1 if result.failed or result.cumulative_error else 0
+        return 1 if (result.failed or result.workbook_errors or unreadable
+                     or (result.cumulative_error and not too_few)) else 0
     except HydraError as exc:
         LOG.error("%s", exc)
         return 1
