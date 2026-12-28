@@ -22,8 +22,8 @@ One release for every platform: the Windows application and the `hydra` command 
 
 **Known issues in the Windows workbooks, to be fixed in 1.5.1**
 
-- If you set your own coverage or identity for plasmids, the search uses it but the count does not, so the Summary can say no replicons were found. Check the `All_hits` sheet, or leave the plasmid cut-offs on Automatic.
-- With different organisms in one run, `Cumulative_results.xlsx` can show one organism's typing under another organism's column. Use each genome's own workbook for its typing.
+- With search cut-offs below the automatic ones (a preset such as *abricate 80% / 80%*, or your own), plasmid replicons found below 95% identity or 60% coverage are not counted, so the Summary can say none. They are listed on the genome's `Plasmids` and `All_hits` sheets with the reason. Automatic settings are not affected.
+- When one run mixes meningococcus with group B streptococcus or *H. influenzae*, `Cumulative_results.xlsx` shows some meningococcal typing under the other organism's column. Each genome's own workbook is right.
 
 **On first launch** HYDRA-Win downloads the four databases it may not ship: CARD, the Ridom *spa* database, hicap's capsule database and ShigEiFinder. Everything else works with no network. If a PC cannot reach them, copy them from another PC (**Databases… → Import from folder…**).
 
