@@ -754,9 +754,9 @@ class App:
             size = self.looked_up[genome.path][1]
             total += size
             state = self.row_state.get(key, {})
-            if state.get("planned") != genome.name:
+            if state.get("planned") != genome.name and not state.get("workbook"):
                 state = {}  # the file's name changed since that run
-            else:  # the run may have written it under another name
+            elif state:  # its report keeps its name, which the run may have chosen
                 genome = replace(genome, name=state["name"])
             shown = human_size(size)
             tags = [state.get("tag", "ready")]
@@ -912,8 +912,9 @@ class App:
         self._start(self._check_worker)
 
     def _explain_preparing(self) -> None:
-        """Only when it takes a while: a normal start is ready at once."""
-        if self.db_work == "preparing":
+        """Only when it takes a while: a normal start is ready at once. What a run
+        has just said stays."""
+        if self.db_work == "preparing" and self.status.cget("text") == "Ready":
             self._handle(("progress", None, PREPARING))
 
     def _check_worker(self) -> None:
@@ -1119,6 +1120,7 @@ class App:
         elif kind == "run_done":
             result: core.AnalysisResult = event[1]
             self._finish()
+            self.db_error = ""  # the run has just read the folder
             self.refresh_db_status()  # the run may have installed what was missing
             self.last_output = result.outdir
             self.bar.stop()

@@ -195,6 +195,21 @@ def test_a_result_is_dropped_when_the_planned_name_changes(app, tmp_path, monkey
     assert [(r["sample"], r["status"]) for r in app.table_snapshot()] == [("S", "Ready")]
 
 
+def test_a_finished_row_keeps_its_report_when_its_planned_name_changes(app, tmp_path,
+                                                                       monkeypatch):
+    app.add_paths([assembly(tmp_path / "S1" / "contigs.fasta")])
+    book = tmp_path / "out" / "contigs" / "contigs.xlsx"
+
+    def analyse(inputs, outdir, *, on_genome, **_kwargs):
+        on_genome(event(inputs[0], "done", result="E. coli", workbook=book))
+        return result(inputs, outdir, workbooks={"contigs": book})
+
+    run(app, monkeypatch, tmp_path / "out", analyse)
+    app.add_paths([assembly(tmp_path / "S2" / "contigs.fasta")])   # both now get their folder
+    assert [(r["sample"], r["status"], r["species"]) for r in app.table_snapshot()] == [
+        ("contigs", "Done", "E. coli"), ("S2_contigs", "Ready", "")]
+
+
 def test_what_was_not_saved_is_said_before_the_path_and_in_a_notice(app, tmp_path,
                                                                     monkeypatch):
     app.add_paths([assembly(tmp_path / "A.fasta"), assembly(tmp_path / "B.fasta")])

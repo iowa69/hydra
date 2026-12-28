@@ -276,6 +276,21 @@ def test_looking_again_keeps_the_result_of_the_run_on_the_status_line(app, store
     assert app.status.cget("text") == "Analysis failed: see the log"
 
 
+def test_a_run_that_worked_does_not_look_for_an_earlier_folder_problem(app, store, tmp_path):
+    app.db_error = "manifest.json is damaged"
+    app._start(lambda: None)
+    app._handle(("run_done", run_result(tmp_path)))
+    assert not app.busy and not app.db_error
+    assert app.status.cget("text").startswith("Finished")
+
+
+def test_a_slow_check_after_a_failed_run_keeps_its_message(app, store, monkeypatch):
+    app.status.configure(text="Analysis failed: see the log")
+    app.db_work = "preparing"
+    app._explain_preparing()
+    assert app.status.cget("text") == "Analysis failed: see the log"
+
+
 # ------------------------------------------------ B83: the first start
 def test_the_databases_are_prepared_off_the_window_thread(app, store, monkeypatch, tmp_path):
     go, threads = threading.Event(), []
