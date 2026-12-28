@@ -41,11 +41,8 @@ jobs:
         # The application's tests. The engine's own tests need pandas and pysam,
         # which the Windows build leaves out; ci.yml runs those on Linux.
         run: >-
-          python -m pytest -q -rs tests/test_app.py tests/test_calls.py tests/test_databases.py
-          tests/test_excel.py tests/test_families.py tests/test_gui.py tests/test_harmonised.py
-          tests/test_inputs.py tests/test_lesions.py tests/test_mashlite.py tests/test_merging.py
-          tests/test_organism_typing.py tests/test_paths.py tests/test_report.py
-          tests/test_settings.py tests/test_species.py tests/test_versions.py
+          python -m pytest -q -rs tests --ignore=tests/test_core.py
+          --ignore=tests/test_organism_typing_integration.py --ignore-glob=tests/test_typing_*.py
 
       - name: Version
         id: version
