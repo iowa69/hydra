@@ -301,9 +301,11 @@ def test_databases_from_an_earlier_home_are_reused(tmp_path):
     from hydra_win import databases
 
     old = DatabaseStore(tmp_path / "LocalAppData" / "Hydra-win" / "db")
-    touch(old.root / "nucl" / "card" / "card.fasta")
+    for path in ("nucl/card/sequences.fna", "nucl/card/meta.tsv", "mlst/blast/mlst.fna",
+                 *(f"{fasta}.{index}" for fasta in ("nucl/card/sequences.fna", "mlst/blast/mlst.fna")
+                   for index in ("nhr", "nin", "nsq")), "mlst/pubmlst/ecoli/adk.tfa"):
+        touch(old.root / path)
     old.record("card", path="nucl/card", kind="nucl", version="4.0.1")
-    touch(old.root / "mlst" / "schemes.tsv", "scheme\n")
     old.record("pubmlst", path="mlst", kind="mlst")
     new = DatabaseStore(tmp_path / "HYDRA-Win" / "db")
     new.record("ncbi", path="nucl/ncbi", kind="nucl")
@@ -314,7 +316,7 @@ def test_databases_from_an_earlier_home_are_reused(tmp_path):
     fresh = DatabaseStore(new.root)
     assert fresh.is_installed("card") and fresh.is_installed("pubmlst")
     assert fresh.installed()["card"]["version"] == "4.0.1"
-    assert (new.root / "nucl" / "card" / "card.fasta").exists()
+    assert (new.root / "nucl" / "card" / "sequences.fna").exists()
     assert not fresh.is_installed("vfdb") and fresh.is_installed("ncbi")
     assert databases.adopt(fresh, ["card"], [old.root]) == []  # already there
 

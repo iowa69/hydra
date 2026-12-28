@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -237,14 +238,153 @@ def missing(store: DatabaseStore, names: tuple[str, ...] = ALL) -> list[str]:
     return [name for name in names if not store.is_installed(name)]
 
 
-def adopt(store: DatabaseStore, names, sources) -> list[str]:
+#: The FASTA a database of each kind is searched through, inside its folder.
+SEARCHED_FASTA = {"nucl": "sequences.fna", "prot": "AMRProt.fa",
+                  "mlst": "blast/mlst.fna", "typing": "blast/alleles.fna"}
+
+#: The DNA point-mutation references: part of 'protein', but outside its folder.
+MUTATION_DIR = "mutation/dna"
+
+
+def _has_data(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _lacking(root: Path, name: str, entry: dict) -> str:
+    """What a copy of database *name* under *root* lacks, "" when it is whole."""
+    kind = spec_for(name).kind
+    folder = root / entry["path"]
+    fasta = SEARCHED_FASTA.get(kind, "")
+    needed = [folder / sketch for sketch in entry.get("sketches", [])]
+    needed += [folder / module / "alleles.fna" for module in entry.get("modules", [])]
+    if fasta:
+        index = f"{fasta}.{'p' if kind == 'prot' else 'n'}"
+        parts = ["hr", "in", "sq"]
+        if (folder / f"{index}db").exists():  # BLAST+ 2.10 and later write four more
+            parts += ["db", "ot", "tf", "to"]
+        needed += [folder / fasta] + [folder / (index + part) for part in parts]
+    if kind in ("nucl", "prot"):
+        needed.append(folder / "meta.tsv")
+    if kind == "prot":
+        needed += [folder / "fam.tsv", folder / "AMRProt-mutation.tsv"]
+        needed += [root / MUTATION_DIR / f"{organism}{suffix}"
+                   for organism in entry.get("organisms", []) for suffix in (".fna", ".tsv")]
+        if not any((root / MUTATION_DIR).glob("*.fna")):
+            return MUTATION_DIR
+    for path in needed:
+        if not _has_data(path):
+            return path.relative_to(root).as_posix()
+    if fasta and isinstance(entry.get("sequences"), int):
+        with open(folder / fasta, "rb") as handle:
+            found = sum(block.count(b">") for block in iter(lambda: handle.read(1 << 20), b""))
+        if found != entry["sequences"]:
+            return f"part of {(folder / fasta).relative_to(root).as_posix()}"
+    if kind == "mlst":
+        schemes = {path.parent for path in (folder / "pubmlst").glob("*/*.tfa")}
+        if len(schemes) < entry.get("schemes", 1):
+            return f"part of {entry['path']}/pubmlst"
+    return ""
+
+
+def _database_files(root: Path, name: str, entry: dict) -> list[Path]:
+    """Every file of database *name* under *root*."""
+    def fail(exc: OSError) -> None:
+        raise exc  # os.walk skips a folder it cannot read
+
+    folders = [root / entry["path"]] + ([root / MUTATION_DIR] if name == "protein" else [])
+    return [Path(parent) / file for folder in folders if folder.is_dir()
+            for parent, _dirs, files in os.walk(folder, onerror=fail, followlinks=True)
+            for file in files]
+
+
+def _typing_files(store: DatabaseStore, other: DatabaseStore, key: str) -> list[Path]:
+    """The files in *other* of the typing sets of module *key* that *store* lacks."""
+    entry, root = organisms.get(key), organism_root(other)
+    lacks, absent = _missing_sets(store, key), _missing_sets(other, key)
+    files = [path for name in lacks if name not in absent
+             for path in entry.files_for(name, root)]
+    if files:
+        # The completion stamp only goes with a module that is now whole.
+        whole = not set(lacks) & set(absent)
+        files += [path for path in entry.provenance_files(root, complete=whole)
+                  if not (store.root / path.relative_to(other.root)).exists()]
+    return list(dict.fromkeys(files))
+
+
+def _is_present(store: DatabaseStore, name: str) -> bool:
+    """Whether nothing of *name* is left to import. Organism typing data is judged
+    by its files: what the zip carries of it has no manifest entry."""
+    key = organisms.key_from_database(name)
+    if key is not None:
+        return not _missing_sets(store, key)
+    if name == "protein" and not store.mutation_organisms():
+        return False  # imported by a version that left them out
+    return store.is_installed(name)
+
+
+def _copy_database(store: DatabaseStore, other: DatabaseStore, name: str, entry: dict) -> bool:
+    """Copy *name* from *other*, putting it in place only once the copy is whole.
+
+    False when *other* does not have it; an error says why it cannot be used.
+    """
+    key = organisms.key_from_database(name)
+    if key is not None:
+        files = _typing_files(store, other, key)
+        if not files and entry:
+            raise HydraError("the copy is incomplete, without "
+                             + ", ".join(_missing_sets(store, key)))
+    elif entry.get("path") and other.is_installed(name):
+        for root in (other.root, store.root):
+            if Path(os.path.abspath(root)) not in \
+                    Path(os.path.abspath(root / entry["path"])).parents:
+                raise HydraError("its manifest entry points outside the database folder")
+        files = _database_files(other.root, name, entry)
+    else:
+        files = []
+    if not files:
+        return False
+    staging = store.root / f".import-{name}"
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        relative = [path.relative_to(other.root) for path in files]
+        for path in relative:
+            (staging / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(other.root / path, staging / path)
+        lacking = _lacking(staging, name, entry) if key is None else ""
+        if lacking:
+            raise HydraError(f"the copy is incomplete, without {lacking}")
+        for path in relative:
+            (store.root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(staging / path, store.root / path)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return True
+
+
+def _record_copy(store: DatabaseStore, name: str, entry: dict) -> None:
+    """store.record(), but keeping the date the data was retrieved: the workbooks
+    state it, and it identifies a copy whose source gives no version."""
+    store.record(name, **entry)
+    if entry.get("installed"):
+        store.manifest()["databases"][name]["installed"] = entry["installed"]
+        store._save_manifest()
+
+
+def adopt(store: DatabaseStore, names, sources,
+          problems: dict[str, str] | None = None) -> list[str]:
     """Copy databases an earlier install already downloaded into another folder.
 
     v0.1.0 kept its databases in ``%LOCALAPPDATA%\\Hydra-win`` (or another
     fallback home) when its own folder was not writable; a newer version
     unzipped somewhere writable reuses them instead of downloading again.
+
+    A gene database is copied whole, over any remains of it here. Of a typing
+    module, part zip and part download, only the sets missing here are copied:
+    an old copy never replaces what a newer zip brought. *problems* receives
+    name -> reason for what a source has but could not be copied.
     """
     adopted: list[str] = []
+    problems = {} if problems is None else problems
     for root in sources:
         root = Path(root)
         try:
@@ -253,26 +393,22 @@ def adopt(store: DatabaseStore, names, sources) -> list[str]:
             other = DatabaseStore(root)
             entries = other.installed()
         except (OSError, HydraError):
+            problems["manifest.json"] = "it cannot be read"
             continue
         for name in names:
-            if name in adopted or store.is_installed(name) or not other.is_installed(name):
+            if name in adopted or _is_present(store, name):
                 continue
-            entry = dict(entries[name])
-            relative = entry.get("path", "")
-            if not relative:
-                continue
-            source, target = root / relative, store.root / relative
+            entry = dict(entries.get(name, {}))
             try:
-                if source.is_dir():
-                    shutil.copytree(source, target, dirs_exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, target)
-            except OSError as exc:
+                if not _copy_database(store, other, name, entry):
+                    continue
+            except (OSError, HydraError) as exc:
                 LOG.warning("could not reuse %s from %s: %s", name, root, exc)
+                problems[name] = str(exc)
                 continue
-            entry.pop("installed", None)
-            store.record(name, **entry)
+            problems.pop(name, None)
+            if entry:
+                _record_copy(store, name, entry)
             LOG.info("reused %s from %s (downloaded by an earlier version)", name, root)
             adopted.append(name)
     return adopted
@@ -296,6 +432,7 @@ def status(store: DatabaseStore) -> list[dict]:
             "source": entry.get("source", ""),
             "reason": failure.get("reason", "" if ok else "not installed yet"),
             "failed_at": failure.get("when", ""),
+            "error": failure.get("reason", ""),
             "impact": "" if ok else IMPACT.get(route.name, f"{route.name} not available"),
         })
     return rows
@@ -358,18 +495,31 @@ def import_folder(store: DatabaseStore, folder: Path | str,
     # manifest under typing-<key>, with its own path under organisms/.
     names = tuple(names) + tuple(name for name in organism_db_names()
                                  if name not in names)
-    wanted = [name for name in names if not store.is_installed(name)]
+    wanted = [name for name in names if not _is_present(store, name)]
     if not wanted:
         return [], "every database is already installed"
-    imported = adopt(store, wanted, roots)
+    problems: dict[str, str] = {}
+    imported = adopt(store, wanted, roots, problems)
     for name in imported:
-        record_outcome(store, name, None)
-        store.record(name, imported_from=str(Path(folder)))
-    still = [name for name in wanted if not store.is_installed(name)]
-    message = (f"imported {', '.join(imported)} from {folder}" if imported
-               else f"{folder} holds none of the missing databases ({', '.join(wanted)})")
-    if imported and still:
+        if _is_present(store, name):
+            record_outcome(store, name, None)
+        if name in store.installed():
+            _record_copy(store, name, {**store.installed()[name],
+                                       "imported_from": str(Path(folder))})
+    still = [name for name in wanted if name not in problems and not _is_present(store, name)]
+    if imported:
+        message = f"imported {', '.join(imported)} from {folder}"
+    elif problems:
+        message = f"nothing was imported from {folder}"
+    else:
+        return [], f"{folder} holds none of the missing databases ({', '.join(wanted)})"
+    if problems:
+        message += "; could not be imported: " + "; ".join(
+            f"{name} ({why})" for name, why in problems.items())
+    if still:
         message += f"; still missing: {', '.join(still)}"
+    if problems:
+        message += ". If the copy is incomplete, copy the whole 'db' folder again"
     return imported, message
 
 
@@ -711,13 +861,33 @@ def shared_pubmlst_copies(key: str, root: Path) -> set[Path]:
     return out
 
 
+#: The files of each download set. A module fetches them one after the other, so
+#: one of them being there does not mean that the download was finished.
+DOWNLOAD_FILES = {
+    "spa": ("spa/sparepeats.fasta", "spa/spatypes.txt"),
+    "cap": ("cap/cap_genes.fna", "cap/IS1016.fna", "cap/cap_proteins.faa"),
+    "shigeifinder": ("shigeifinder/genes.fasta", "shigeifinder/genes.json"),
+}
+
+
+def _missing_sets(store: DatabaseStore, key: str) -> list[str]:
+    """The typing sets of module *key* that are absent or only partly there."""
+    entry, root = organisms.get(key), organism_root(store)
+    return [db.name for db in entry.databases
+            if not entry.files_for(db.name, root)
+            or not all(_has_data(entry.root(root) / path)
+                       for path in DOWNLOAD_FILES.get(db.name, ()))]
+
+
 def organism_status(store: DatabaseStore) -> list[dict]:
     """One row per organism typing module, for the GUI and the log."""
     root = organism_root(store)
+    failures = load_failures(store)
     rows = []
     for route in ORGANISM_ROUTES:
         entry = organisms.get(route.key)
-        missing_dbs = entry.missing_databases(root)
+        missing_dbs = _missing_sets(store, route.key)
+        failure = failures.get(f"typing-{route.key}", {}) if missing_dbs else {}
         rows.append({
             "name": f"typing-{route.key}",
             "title": f"{entry.title} typing",
@@ -730,6 +900,9 @@ def organism_status(store: DatabaseStore) -> list[dict]:
             "missing": missing_dbs,
             "offline": route.offline,
             "why": route.why,
+            "reason": failure.get("reason", "not installed yet" if missing_dbs else ""),
+            "failed_at": failure.get("when", ""),
+            "error": failure.get("reason", ""),
             "impact": "" if entry.installed(root) else
                       f"no {entry.title} typing: its data is not installed "
                       f"(not a negative result)",
@@ -738,16 +911,9 @@ def organism_status(store: DatabaseStore) -> list[dict]:
 
 
 def organism_missing(store: DatabaseStore) -> list[str]:
-    """Modules that still need their first-launch download."""
-    root = organism_root(store)
-    out = []
-    for route in ORGANISM_ROUTES:
-        entry = organisms.get(route.key)
-        if [name for name in route.download if not entry.files_for(name, root)]:
-            out.append(route.key)
-        elif not entry.installed(root):
-            out.append(route.key)
-    return out
+    """Modules with a typing set left to fetch: their first-launch download, or
+    what an interrupted one left out."""
+    return [route.key for route in ORGANISM_ROUTES if _missing_sets(store, route.key)]
 
 
 def install_organisms(store: DatabaseStore, keys: list[str],
@@ -768,6 +934,10 @@ def install_organisms(store: DatabaseStore, keys: list[str],
                      f"({index + 1}/{len(ordered)})")
         started = time.time()
         try:
+            if _missing_sets(store, key):
+                # With its completion stamp there, fetch() would do nothing.
+                for stamp in entry.stamp_files(root):
+                    stamp.unlink()
             # install_organism() runs the module's own fetch() and then records
             # it in the manifest; fetching here as well would download the same
             # files twice on a PC that has none of them yet.
