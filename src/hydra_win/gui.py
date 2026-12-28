@@ -14,6 +14,7 @@ import os
 import queue
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import tkinter as tk
@@ -274,6 +275,26 @@ def _wrap(label: tk.Widget, parent: tk.Widget, margin: int = 0) -> None:
 
 
 # ----------------------------------------------------------------------- app
+ANALYSIS_RUNNING = "An analysis is running; add genomes when it has finished."
+PREPARING = ("Preparing the databases. The first start can take a few minutes; "
+             "please leave the window open.")
+
+
+def _incomplete(row: dict) -> bool:
+    """A database, or a part of it, is missing: an organism module counts as
+    installed when only what the zip carries of it is there."""
+    return not row["installed"] or bool(row.get("missing") or row.get("error"))
+
+
+def _impact(row: dict) -> str:
+    """What a run cannot do because *row* is incomplete."""
+    if row.get("impact"):
+        return row["impact"]
+    if row.get("missing"):
+        return f"no {', '.join(row['missing'])} data"
+    return "its last download failed"
+
+
 class App:
     def __init__(self, root: tk.Tk, check_db: bool = True):
         self.root = root
@@ -288,6 +309,10 @@ class App:
         self.db_dialog: DatabasesDialog | None = None
         #: database -> what a run cannot do without it (from the last check).
         self.missing_dbs: dict[str, str] = {}
+        #: Why the last check could not read the database folder.
+        self.db_error = ""
+        #: While busy: "preparing" or "downloading" databases, or "" for an analysis.
+        self.db_work = ""
         self.notice_text = ""
         #: Per-file state from the current/last run, keyed by normalised path.
         self.row_state: dict[str, dict] = {}
@@ -616,8 +641,8 @@ class App:
 
     # --------------------------------------------------------------- inputs
     def add_paths(self, paths) -> None:
-        if self.busy:
-            self.show_notice("An analysis is running; add genomes when it has finished.")
+        if self.busy and not self.db_work:
+            self.show_notice(ANALYSIS_RUNNING)
             return
         intake = core.scan_inputs([Path(p) for p in paths])
         known = {os.path.normcase(str(p.resolve())) for p in self.files}
@@ -748,6 +773,9 @@ class App:
         for button in (self.files_button, self.folder_button, self.browse_button,
                        self.settings_button):
             button.configure(state=idle)
+        if self.db_work:  # genomes can be added while the databases arrive
+            self.files_button.configure(state="normal")
+            self.folder_button.configure(state="normal")
         self.clear_button.configure(state="normal" if n and not self.busy else "disabled")
         self.remove_button.configure(
             state="normal" if self.tree.selection() and not self.busy else "disabled")
@@ -801,10 +829,15 @@ class App:
     def _start(self, target, *args) -> None:
         self.busy = True
         self._update_buttons()
+        if self.db_dialog is not None:  # its buttons wait until the work is done
+            self.db_dialog.fill(self.db_dialog.rows)
         threading.Thread(target=target, args=args, daemon=True).start()
 
     def _finish(self) -> None:
         self.busy = False
+        self.db_work = ""
+        if self.notice_text == ANALYSIS_RUNNING:
+            self.dismiss_notice()
         self._update_buttons()
 
     def database_status(self) -> list[dict]:
@@ -818,19 +851,30 @@ class App:
 
     def refresh_db_status(self) -> list[dict]:
         """Update the status line under the log from the database folder."""
-        try:
-            rows = self.database_status()
-        except Exception as exc:  # noqa: BLE001
-            self.db_label.configure(text="Database folder problem (see the log)")
-            self.append_log(f"Database check failed: {exc}")
+        if self.db_error:  # look again, in a thread: it may have to copy the databases
+            self.check_databases()
+        if self.db_error or self.db_work == "preparing":
             return []
-        self.missing_dbs = {r["name"]: r["impact"] for r in rows if not r["installed"]}
+        try:
+            return self._show_db_status(self.database_status())
+        except Exception as exc:  # noqa: BLE001
+            return self._show_db_status([], str(exc) or type(exc).__name__)
+
+    def _show_db_status(self, rows: list[dict], error: str = "") -> list[dict]:
+        self.db_error = error
+        self.missing_dbs = {r["name"]: _impact(r) for r in rows if _incomplete(r)}
         ok = len(rows) - len(self.missing_dbs)
-        if not self.missing_dbs:
+        if error:
+            self.db_label.configure(text="Database folder problem (see the log)",
+                                    foreground=C["fail"])
+            self.append_log(f"Database check failed: {error}")
+        elif not self.missing_dbs:
             self.db_label.configure(text=f"Databases: all {len(rows)} ready",
                                     foreground=C["muted"])
         else:
-            names = ", ".join(SHORT_MISSING.get(n, n) for n in self.missing_dbs)
+            parts = {r["name"]: f"{r['name']} ({', '.join(r['missing'])})" for r in rows
+                     if r["installed"] and r.get("missing")}
+            names = ", ".join(SHORT_MISSING.get(n, parts.get(n, n)) for n in self.missing_dbs)
             self.db_label.configure(text=f"Databases: {ok} of {len(rows)} ready · missing: {names}",
                                     foreground=C["fail"])
         if self.db_dialog is not None:
@@ -838,21 +882,35 @@ class App:
         return rows
 
     def check_databases(self) -> None:
+        if self.busy:
+            return
+        self.db_work = "preparing"
+        self.db_label.configure(text="Preparing databases…", foreground=C["muted"])
+        self.root.after(1000, self._explain_preparing)
+        self._start(self._check_worker)
+
+    def _explain_preparing(self) -> None:
+        """Only when it takes a while: a normal start is ready at once."""
+        if self.db_work == "preparing":
+            self._handle(("progress", None, PREPARING))
+
+    def _check_worker(self) -> None:
         from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
 
         from . import databases, runtime  # noqa: PLC0415
 
         try:
-            rt = runtime.prepare()
-            missing = databases.missing(DatabaseStore(rt.db_root))
+            store = DatabaseStore(runtime.prepare().db_root)
+            missing = databases.missing(store) + [
+                f"typing-{key}" for key in databases.organism_missing(store)]
+            self.events.put(("db_checked", self.database_status(), missing, ""))
         except Exception as exc:  # noqa: BLE001
-            self.db_label.configure(text="Database folder problem (see the log)")
-            self.append_log(f"Database check failed: {exc}")
-            return
-        self.refresh_db_status()
-        if not missing:
-            return
-        self.db_label.configure(text=f"Getting {len(missing)} database(s)…")
+            self.events.put(("db_checked", [], [], str(exc) or type(exc).__name__))
+
+    def _get_databases(self, missing: list[str]) -> None:
+        self.db_work = "downloading"
+        self.db_label.configure(text=f"Getting {len(missing)} database(s)…",
+                                foreground=C["muted"])
         self.append_log("First launch: getting the databases that cannot be shipped in the "
                         f"zip ({', '.join(missing)}), from an earlier installation if there is "
                         "one, otherwise by downloading them. This happens once and can take "
@@ -862,6 +920,7 @@ class App:
     def retry_downloads(self) -> None:
         if self.busy:
             return
+        self.db_work = "downloading"
         self.append_log("Retrying the database downloads…")
         self.db_label.configure(text="Downloading databases…", foreground=C["muted"])
         self._start(self._download_worker)
@@ -878,6 +937,8 @@ class App:
                       "folder)", parent=self.db_dialog.win if self.db_dialog else self.root)
         if not folder:
             return ""
+        if self.busy:  # both would write the same folder
+            return "wait until the analysis or download has finished, then import again"
         try:
             _imported, message = databases.import_folder(
                 DatabaseStore(runtime.prepare().db_root), folder)
@@ -991,6 +1052,15 @@ class App:
                               workbook=e.workbook)
             elif e.status == "failed":
                 self._set_row(e.genome, status="Failed", tag="failed", error=e.error)
+        elif kind == "db_checked":
+            rows, missing, error = event[1:]
+            self._finish()
+            if self.status.cget("text") == PREPARING:
+                self._reset_bar()
+                self.status.configure(text="Ready")
+            self._show_db_status(rows, error)
+            if missing:
+                self._get_databases(missing)
         elif kind == "db_done":
             self._finish()
             self._reset_bar()
@@ -1002,13 +1072,14 @@ class App:
                 missing = "; ".join(self.missing_dbs.values())
                 self.status.configure(text=(
                     f"{', '.join(failures)} could not be downloaded (reason in the log and "
-                    "under Databases…; Retry there, or import a copy from another PC). Runs "
-                    f"go ahead without them: {missing}"))
+                    "under Databases…; Retry there, or import a copy from another PC)."
+                    + (f" Runs go ahead without them: {missing}" if missing else "")))
             else:
                 self.status.configure(text="Ready")
         elif kind == "run_done":
             result: core.AnalysisResult = event[1]
             self._finish()
+            self.refresh_db_status()  # the run may have installed what was missing
             self.last_output = result.outdir
             self.bar.stop()
             self.bar.configure(mode="determinate")
@@ -1030,6 +1101,7 @@ class App:
                 self._error("No genome could be analysed. The log explains why.")
         elif kind == "run_failed":
             self._finish()
+            self.refresh_db_status()
             self._reset_bar()
             for key, state in self.row_state.items():
                 if state.get("tag") in ("queued", "running"):
@@ -1120,6 +1192,9 @@ class DatabasesDialog:
             self.tree.heading(key, text=heading, anchor="w")
             self.tree.column(key, width=width * char, anchor="w", stretch=key == "status")
         self.tree.tag_configure("missing", foreground=C["fail"])
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y", padx=(0, 1), pady=1)
         self.tree.pack(fill="both", expand=True, padx=1, pady=1)
         self.detail = tk.Label(body, text="", font=f["small"], bg=C["card"], fg=C["text"],
                                justify="left", wraplength=int(760 * s))
@@ -1128,8 +1203,9 @@ class DatabasesDialog:
         buttons.pack(fill="x", pady=(int(10 * s), 0))
         self.retry_button = ttk.Button(buttons, text="Retry download", command=self.retry)
         self.retry_button.pack(side="left")
-        ttk.Button(buttons, text="Import from folder…", command=self.import_folder).pack(
-            side="left", padx=(int(8 * s), 0))
+        self.import_button = ttk.Button(buttons, text="Import from folder…",
+                                        command=self.import_folder)
+        self.import_button.pack(side="left", padx=(int(8 * s), 0))
         ttk.Button(buttons, text="Close", style="Primary.TButton", command=self.close).pack(
             side="right")
         win.bind("<Escape>", lambda _e: self.close())
@@ -1147,40 +1223,62 @@ class DatabasesDialog:
 
     @staticmethod
     def status_text(row: dict) -> str:
-        if row.get("missing") and row["installed"]:
-            return (f"installed, except {', '.join(row['missing'])} "
-                    f"(downloaded on this PC): {row.get('offline', '')}")
+        reason = row.get("error") or row.get("reason")
+        if row["installed"] and _incomplete(row):
+            if row.get("missing"):
+                return (f"Installed, except {', '.join(row['missing'])}: "
+                        f"{reason or 'not installed yet'}")
+            return f"Installed, but the last download failed: {reason}"
         if row["installed"]:
             version = row.get("version") or ""
             when = (row.get("installed_on") or "")[:10]
             return "Installed" + (f" · {version}" if version and version != "unknown" else "") + \
                 (f" · {when}" if when else "")
-        reason = row.get("reason") or "not installed"
-        return f"MISSING: {reason}"
+        return f"MISSING: {reason or 'not installed'}"
 
     def fill(self, rows: list[dict]) -> None:
         self.rows = rows
         self.tree.delete(*self.tree.get_children())
+        width = self.COLUMNS[2][2]
+        missing_lines = []
         for row in rows:
             route = {"bundled": "Bundled in the zip",
                      "first launch": "Downloaded on this PC",
                      "bundled + first launch": "Zip, part downloaded"}.get(
                          row["route"], "Downloaded on this PC")
-            self.tree.insert("", "end", values=(row["title"], route, self.status_text(row)),
-                             tags=("missing",) if not row["installed"] else ())
-        missing = [r for r in rows if not r["installed"]]
-        self.detail.configure(
-            text=("Without the missing databases a run still completes, and says so in every "
-                  "Summary sheet: " + "; ".join(f"{r['title']}: {r['impact']}" for r in missing))
-            if missing else "Every database is installed.",
-            fg=C["fail"] if missing else C["ok"])
-        can_retry = any(not r["installed"] and r["route"] != "bundled" for r in rows)
-        self.retry_button.configure(state="normal" if can_retry and not self.app.busy
-                                    else "disabled")
+            # A cell cannot wrap: a long reason goes on in lines of its own.
+            for n, line in enumerate(textwrap.wrap(self.status_text(row), width)):
+                iid = self.tree.insert("", "end",
+                                       values=("", "", line) if n else (row["title"], route, line),
+                                       tags=("missing",) if _incomplete(row) else ())
+                if _incomplete(row):
+                    missing_lines.append(iid)
+        if missing_lines:  # at the end of the list, out of sight; the first one matters most
+            self.tree.see(missing_lines[-1])
+            self.tree.see(missing_lines[0])
+        app = self.app
+        missing = [r for r in rows if _incomplete(r)]
+        if app.db_work == "preparing":
+            text, colour = "The databases are being prepared…", C["muted"]
+        elif not rows:
+            text, colour = (f"The database folder could not be read: {app.db_error}\nUnzip "
+                            "HYDRA-Win again, into a folder you can write to such as "
+                            "Documents."), C["fail"]
+        elif missing:
+            text, colour = ("Without the missing databases a run still completes, and says so in "
+                            "every Summary sheet: " + "; ".join(
+                                f"{r['title']}: {_impact(r)}" for r in missing)), C["fail"]
+            if app.busy:
+                text += (f"\nRetry and Import are available when the "
+                         f"{'download' if app.db_work else 'analysis'} has finished.")
+        else:
+            text, colour = "Every database is installed.", C["ok"]
+        self.detail.configure(text=text, fg=colour)
+        self.retry_button.configure(state="normal" if missing and not app.busy else "disabled")
+        self.import_button.configure(state="normal" if rows and not app.busy else "disabled")
 
     def retry(self) -> None:
         self.app.retry_downloads()
-        self.retry_button.configure(state="disabled")
 
     def import_folder(self) -> None:
         message = self.app.import_databases()
@@ -1605,6 +1703,7 @@ def _smoke(app: App, opts, report: dict):
     root.lift()
     root.attributes("-topmost", True)
     yield 1.5
+    yield ("until", lambda: not app.busy, opts.timeout)  # the databases are being checked
     report["empty"] = {"files": len(app.files), "run_enabled": str(app.run_button["state"])}
     yield ("shot", "1-empty")
 
