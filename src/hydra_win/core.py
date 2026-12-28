@@ -57,14 +57,19 @@ def _strip(name: str, suffixes: Sequence[str]) -> str:
     return name
 
 
+#: How macOS names the companion file it writes beside every real one on USB
+#: sticks, network shares and in zip archives.
+_MAC_COMPANION = "._"
+
+
 def is_fasta_name(path: Path | str) -> bool:
     name = _strip(Path(path).name.lower(), COMPRESSED)
-    return name.endswith(FASTA_SUFFIXES)
+    return name.endswith(FASTA_SUFFIXES) and not name.startswith(_MAC_COMPANION)
 
 
 def is_fastq_name(path: Path | str) -> bool:
     name = _strip(Path(path).name.lower(), READ_COMPRESSED)
-    return name.endswith(FASTQ_SUFFIXES)
+    return name.endswith(FASTQ_SUFFIXES) and not name.startswith(_MAC_COMPANION)
 
 
 @dataclass
@@ -78,6 +83,9 @@ class Intake:
     #: inside a dropped folder are ignored without comment.
     other: list[Path] = field(default_factory=list)
     missing: list[Path] = field(default_factory=list)
+    #: Named like a sequence file, or named explicitly, but the system will not
+    #: say what it is: no permission, or a link Windows cannot follow.
+    unreadable: list[Path] = field(default_factory=list)
 
     def rejection_message(self) -> str:
         """One sentence (or two) about what was not added, or ''."""
@@ -95,6 +103,13 @@ class Intake:
         n = len(self.missing)
         if n:
             parts.append(f"{n} path{'s' if n != 1 else ''} could not be found.")
+        n = len(self.unreadable)
+        if n:
+            them = "them" if n != 1 else "it"
+            parts.append(f"{n} file{'s' if n != 1 else ''} could not be read "
+                         f"({', '.join(p.name for p in self.unreadable[:3])}"
+                         f"{', ...' if n > 3 else ''}). Check that you can open {them}, "
+                         f"then add {them} again.")
         return " ".join(parts)
 
 
@@ -111,15 +126,31 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
 
     for raw in paths:
         path = Path(raw)
-        if path.is_dir():
-            for child in sorted(path.rglob("*")):
-                if not child.is_file():
-                    continue
+        try:
+            is_dir, is_file = path.is_dir(), path.is_file()
+        except OSError:
+            intake.unreadable.append(path)
+            continue
+        if is_dir:
+            children = []
+            try:
+                for child in path.rglob("*"):
+                    children.append(child)
+            except OSError as exc:  # Python before 3.12, on a subfolder it cannot list
+                intake.unreadable.append(Path(exc.filename or path))
+            for child in sorted(children):
                 if is_fasta_name(child):
-                    add(intake.assemblies, child)
+                    bucket = intake.assemblies
                 elif is_fastq_name(child):
-                    add(intake.fastq, child)
-        elif path.is_file():
+                    bucket = intake.fastq
+                else:
+                    continue
+                try:
+                    if child.is_file():
+                        add(bucket, child)
+                except OSError:  # one bad entry must not lose the rest of the folder
+                    intake.unreadable.append(child)
+        elif is_file:
             if is_fasta_name(path):
                 add(intake.assemblies, path)
             elif is_fastq_name(path):
@@ -132,7 +163,10 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
 
 
 def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
-    """Files and folders -> assembly files, logging whatever was left out."""
+    """Files and folders -> assembly files, logging whatever was left out.
+
+    A path that does not exist is not logged: analyse() reports it as a failed genome.
+    """
     intake = scan_inputs(paths)
     if intake.fastq:
         LOG.warning("not analysing %d FASTQ read file(s) (%s%s): %s analyses assemblies "
@@ -140,8 +174,8 @@ def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
                     ", ..." if len(intake.fastq) > 3 else "", APP_NAME)
     for path in intake.other:
         LOG.warning("skipping %s: not a FASTA assembly (.fasta/.fa/.fna/.fas[.gz])", path.name)
-    for path in intake.missing:
-        LOG.warning("skipping %s: no such file or folder", path)
+    for path in intake.unreadable:
+        LOG.warning("not analysing %s: it cannot be read", path)
     return intake.assemblies
 
 
@@ -788,6 +822,13 @@ def analyse(inputs: Sequence[Path | str], outdir: Path | str, *, cumulative: boo
     try:
         return _analyse(rt, inputs, outdir, cumulative, settings, offline, progress, keep_temp,
                         log_path, on_genome)
+    except Exception as exc:
+        # The caller logs this too, but only after this file is closed. Written
+        # to the file alone, so the console and the window show it once.
+        trace = None if isinstance(exc, HydraError) else (type(exc), exc, exc.__traceback__)
+        file_handler.handle(LOG.makeRecord(LOG.name, logging.ERROR, __file__, 0,
+                                           "analysis failed: %s", (exc,), trace))
+        raise
     finally:
         LOG.removeHandler(file_handler)
         file_handler.close()
