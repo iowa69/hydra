@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hydra-amr"
-version = "1.4.0"
+version = "1.5.0"
 description = "Hydra - unified AMR, virulence, point-mutation, MLST and lineage typing from assemblies and raw reads"
 readme = "README.md"
 license = "MIT"
@@ -50,8 +50,10 @@ testpaths = ["tests"]
 addopts = "-q --import-mode=prepend"
 filterwarnings = ["default"]
 
+# The Windows application (src/hydra_win) is released as a zip, not in this package.
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["hydra_amr*"]
 
 [tool.setuptools.package-data]
 hydra_amr = ["data/**/*"]

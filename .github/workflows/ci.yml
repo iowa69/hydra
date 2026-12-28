@@ -36,9 +36,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install .[all] pytest pyflakes
       - name: Lint
-        run: python -m pyflakes src/hydra_amr tests
-      - name: Test
-        run: python -m pytest tests/test_core.py -q
+        run: python -m pyflakes src/hydra_amr src/hydra_win tests
+      - name: Test the engine
+        run: python -m pytest tests/test_core.py tests/test_lesions.py tests/test_organism_typing_integration.py tests/test_typing_*.py -q
+      # The Windows application needs Python 3.10; its window tests need a
+      # display and run on Windows, in build.yml.
+      - name: Test the application
+        if: matrix.python != '3.9'
+        run: |
+          pip install truststore
+          python -m pytest tests -q --ignore=tests/test_gui.py --ignore=tests/test_core.py --ignore=tests/test_lesions.py --ignore=tests/test_organism_typing_integration.py --ignore-glob='tests/test_typing_*.py'
       - name: CLI smoke test
         run: |
           hydra --version

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os  # HYDRA-WIN PATCH
 import re
 import shutil
 import subprocess
@@ -106,7 +107,10 @@ def _get_via_tool(url: str, dest: Path) -> bool:
         if shutil.which(command[0]) is None:
             continue
         LOG.debug("retrying %s with %s", url, command[0])
-        if (subprocess.run(command, capture_output=True).returncode == 0
+        # HYDRA-WIN PATCH: no console window and no inherited stdin on Windows.
+        hidden = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        if (subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                           **hidden).returncode == 0
                 and dest.exists() and dest.stat().st_size > 0):
             return True
     return False

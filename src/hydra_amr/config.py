@@ -78,6 +78,13 @@ class Thresholds:
     #: override these, so ``--min-identity 60`` is honoured even where a database
     #: would normally impose a stricter cut-off.
     explicit: set = field(default_factory=set)
+    #: HYDRA-WIN PATCH 7 (see docs/engine-changes.txt): (identity, coverage) for single
+    #: nucleotide databases; None keeps that database's usual cut-off.
+    per_database: dict = field(default_factory=dict)
+    #: HYDRA-WIN PATCH 7: no gene family's curated identity is held above this
+    #: in the protein search; None leaves them as NCBI set them. Unlike an
+    #: explicit protein_min_identity it only ever loosens, so nothing is lost.
+    protein_identity_cap: float | None = None
 
     def set_explicit(self, name: str, value) -> None:
         setattr(self, name, value)
@@ -93,6 +100,11 @@ class Thresholds:
             value = getattr(self, name)
             if not 0.0 <= value <= 100.0:
                 raise HydraError(f"--{name.replace('_', '-')} must be between 0 and 100 (got {value})")
+        for database, pair in self.per_database.items():
+            for value in pair:
+                if value is not None and not 0.0 <= value <= 100.0:
+                    raise HydraError(f"the cut-offs for {database} must be between 0 and 100 "
+                                     f"(got {value})")
         for name in ("min_allele_fraction", "fixed_allele_fraction"):
             value = getattr(self, name)
             if not 0.0 <= value <= 1.0:

@@ -1300,7 +1300,14 @@ def _pathotype(genes: dict[str, _Gene], stx: TypingResult,
                shigella: TypingResult) -> TypingResult:
     """The diarrhoeagenic/extraintestinal pathotype, with the rule applied."""
     found = {group: _group_present(genes, group) for group in MARKER_GROUPS}
-    stx_positive = stx.call not in ("none detected", "not determined", "-", "")
+    # HYDRA-WIN PATCH 12: "stx was looked for and is not there" and "stx could
+    # not be read" are different findings, and only the first supports an EPEC
+    # call. A missing StxTyper database yields call="not determined", which
+    # left stx_positive False and sent an EHEC down the "eae present, bfpA
+    # absent, stx absent -> atypical EPEC" branch - the one pathotype whose
+    # whole point is that it does not produce Shiga toxin.
+    stx_known = stx.call not in ("not determined", "-", "")
+    stx_positive = stx_known and stx.call != "none detected"
     labels: list[str] = []
     rules: list[str] = []
 
@@ -1319,6 +1326,13 @@ def _pathotype(genes: dict[str, _Gene], stx: TypingResult,
             labels.append("STEC (eae-negative)")
             rules.append("stx present, eae absent -> Shiga toxin-producing "
                          "E. coli without the LEE")
+    elif eae and not stx_known:
+        labels.append("not determined")
+        rules.append("eae (the LEE intimin) is present, but the Shiga-toxin "
+                     "result could not be read, and that is exactly what "
+                     "separates EHEC from EPEC here: eae with stx is EHEC, eae "
+                     "without it is EPEC. Install the StxTyper reference "
+                     "proteins and re-run before reporting a pathotype")
     elif eae:
         if found["bfpA"]:
             labels.append("typical EPEC")

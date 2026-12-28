@@ -92,6 +92,7 @@ summary{cursor:pointer;color:var(--accent);font-size:13px}
 """
 
 _JS = """
+var NUM_RE=/^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?$/;
 document.querySelectorAll('table.sortable thead th').forEach(function(th){
   th.addEventListener('click',function(){
     // cellIndex is the column within this table; a document-wide counter would
@@ -105,16 +106,23 @@ document.querySelectorAll('table.sortable thead th').forEach(function(th){
     th.closest('tr').querySelectorAll('th').forEach(function(o){o.dataset.asc='';});
     th.dataset.asc=asc?'1':'0';
     rows.sort(function(a,b){
-      var x=a.cells[idx]?a.cells[idx].innerText.trim():'';
-      var y=b.cells[idx]?b.cells[idx].innerText.trim():'';
+      var x=a.cells[idx]?a.cells[idx].textContent.trim():'';
+      var y=b.cells[idx]?b.cells[idx].textContent.trim():'';
       if(x===''&&y!=='') return 1;
       if(y===''&&x!=='') return -1;
-      var nx=parseFloat(x),ny=parseFloat(y);
-      var both=!isNaN(nx)&&!isNaN(ny)&&x!==''&&y!=='';
-      var c=both?(nx-ny):x.localeCompare(y,undefined,{numeric:true});
+      /* HYDRA-WIN PATCH 18: parseFloat stops at the first non-numeric
+         character, so "24-001" and "24-002" both became 24 and compared equal,
+         as did the ISO dates, the locus names and the "100/98" identity cells.
+         Only a value that is numeric end to end sorts as a number; the rest
+         sort as text, which already handles embedded digits. */
+      var both=NUM_RE.test(x)&&NUM_RE.test(y);
+      var c=both?(Number(x)-Number(y))
+                :x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'});
       return asc?c:-c;
     });
-    rows.forEach(function(r){tb.appendChild(r);});
+    var frag=document.createDocumentFragment();
+    rows.forEach(function(r){frag.appendChild(r);});
+    tb.appendChild(frag);
   });
 });
 document.querySelectorAll('input[data-filter]').forEach(function(inp){
@@ -204,6 +212,11 @@ def _order_axes(frame: pd.DataFrame) -> pd.DataFrame:
         def order(values):
             distance = pdist(values, metric="jaccard" if set(values.flatten()) <= {0.0, 1.0}
                              else "euclidean")
+            # HYDRA-WIN PATCH 17: Jaccard between two all-zero rows is 0/0, so
+            # any cohort with two samples carrying no hits made pdist return
+            # NaN, linkage raise, and the whole heatmap fall back to prevalence
+            # ordering. Two identically empty samples are identical, distance 0.
+            distance = np.nan_to_num(distance, nan=0.0, posinf=1.0, neginf=0.0)
             if not len(distance) or not distance.any():
                 return list(range(values.shape[0]))
             return list(leaves_list(linkage(distance, method="average")))

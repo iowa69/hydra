@@ -1,0 +1,18 @@
+One release for every platform: the Windows application and the `hydra` command now come from one repository, with one version number and one analysis engine.
+
+| For | File |
+|---|---|
+| **Windows** | `HYDRA-Win-windows-x64.zip`: unzip into a folder you can write to (not Program Files), double-click `HYDRA-Win.exe`. [Guide](https://github.com/iowa69/hydra/blob/v1.5.0/docs/windows.md) |
+| **Linux and macOS** | `hydra_amr-1.5.0-py3-none-any.whl`: the `hydra` command. [Install](https://github.com/iowa69/hydra/blob/v1.5.0/README.md#install) |
+| **Source** | `hydra_amr-1.5.0.tar.gz` |
+
+`SHA256SUMS.txt` lists the checksum of each file.
+
+**What's new in 1.5.0**
+
+- **HYDRA-Win moved here** from its own repository, and its version number follows Hydra's: 1.5.0 comes after HYDRA-Win 0.7.0. Databases an earlier HYDRA-Win downloaded are reused.
+- **The `hydra` command now uses the engine HYDRA-Win corrected**, so its results change. Genes are named and counted by AMRFinderPlus's own rules, an allele name needs an exact match, and several wrong calls are fixed. [Every change, with its reason](https://github.com/iowa69/hydra/blob/v1.5.0/docs/engine-changes.txt). The performance figures in the README were measured with 1.4.0 and have not been re-run.
+@@FIXES@@
+**On first launch** HYDRA-Win downloads the four databases it may not ship: CARD, the Ridom *spa* database, hicap's capsule database and ShigEiFinder. Everything else works with no network. If a PC cannot reach them, copy them from another PC (**Databases… → Import from folder…**).
+
+**Databases and licences:** [what the zip carries, from where and under which terms](https://github.com/iowa69/hydra/blob/v1.5.0/docs/databases.md), and `db/DATABASES.txt` inside the zip.

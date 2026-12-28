@@ -1755,16 +1755,55 @@ def _call_markers(hits: dict[str, GeneHit], manifest: dict,
         alleles[spec.name] = f"{hit.state} - {hit.evidence()}"
         found.append(spec.name)
 
+    # HYDRA-WIN PATCH 14: hvgA is the direct CC17 marker - this panel screens
+    # for it against COH1 with a measured identity gap behind the threshold -
+    # and the CC17 call was nonetheless made from srr2 alone, with both this
+    # field and the note below stating flatly that "hvgA is not called by this
+    # module". That text predates the hvgA spec and was never revisited, so a
+    # report could grade hvgA intact at 100% identity over all 522 residues and
+    # deny having called it in the same breath. Worse, hvgA intact with srr2
+    # absent read "argues against CC17" - inverted for the hypervirulent
+    # neonatal-meningitis clone, on the one marker that identifies it.
     srr2 = hits.get("srr2")
-    cc17 = srr2 is not None and srr2.present
-    alleles["CC17_marker"] = (
-        "srr2 present: this is the ST-17 / CC17-restricted adhesin, so the "
-        "isolate is probably the hypervirulent neonatal-meningitis clone. "
-        "Confirm with the MLST sequence type; hvgA, the usual CC17 marker, is "
-        "not called by this module"
-        if cc17 else
-        "srr2 not detected, which argues against CC17; srr1 is the adhesin of "
-        "the other lineages")
+    srr2_present = srr2 is not None and srr2.present
+    hvgA = hits.get("hvgA")
+    hvgA_callable = "hvgA" not in unresolved
+    hvgA_present = hvgA_callable and hvgA is not None and hvgA.present
+    cc17 = hvgA_present or srr2_present
+    if hvgA_present and srr2_present:
+        alleles["CC17_marker"] = (
+            "hvgA and srr2 are both present: hvgA is the CC17 hypervirulence "
+            "and meningeal-tropism marker and srr2 is the ST-17-restricted "
+            "adhesin, so this is the hypervirulent neonatal-meningitis clone "
+            "on two independent markers. Confirm with the MLST sequence type")
+    elif hvgA_present:
+        alleles["CC17_marker"] = (
+            "hvgA is present but srr2 is not: hvgA is the direct CC17 marker, "
+            "so CC17 is supported. srr2 is the usual companion and its absence "
+            "is worth checking - confirm with the MLST sequence type before "
+            "reporting the hypervirulent clone")
+    elif srr2_present and hvgA_callable:
+        alleles["CC17_marker"] = (
+            "srr2 is present but hvgA is not: srr2 is the ST-17 / "
+            "CC17-restricted adhesin, so CC17 is supported, but hvgA - the "
+            "hypervirulence and meningeal-tropism marker itself - was searched "
+            "for and not found. Confirm with the MLST sequence type")
+    elif srr2_present:
+        alleles["CC17_marker"] = (
+            "srr2 present: this is the ST-17 / CC17-restricted adhesin, so the "
+            "isolate is probably the hypervirulent neonatal-meningitis clone. "
+            "Confirm with the MLST sequence type; hvgA, the usual CC17 marker, "
+            "could not be called against this reference set")
+    elif hvgA_callable:
+        alleles["CC17_marker"] = (
+            "neither hvgA nor srr2 was found, and both were searched for, "
+            "which argues against CC17; srr1 is the adhesin of the other "
+            "lineages")
+    else:
+        alleles["CC17_marker"] = (
+            "srr2 not detected, which argues against CC17; srr1 is the adhesin "
+            "of the other lineages. hvgA could not be called against this "
+            "reference set, so the direct marker was not examined")
     pbp = hits.get("pbp2x")
     if pbp is not None and pbp.present:
         if pbp.identity_pct >= 100.0:
@@ -1788,10 +1827,11 @@ def _call_markers(hits: dict[str, GeneHit], manifest: dict,
         f"capsular: {cps.alleles.get('vaccine_coverage', 'not determined')}; "
         f"protein candidates detected: "
         + (", ".join(g for g in ("bca", "sip", "pilA") if g in found) or "none"))
-    notes.append(
-        "hvgA is not called: RefSeq does not name the gene in the reference "
-        "assemblies this panel is built from and no versioned reference set is "
-        "downloadable, so srr2 is reported as the CC17 marker instead")
+    if not hvgA_callable:
+        notes.append(
+            "hvgA is not called: RefSeq does not name the gene in the reference "
+            "assemblies this panel is built from and no versioned reference set "
+            "is downloadable, so srr2 is reported as the CC17 marker instead")
     notes.append(
         "the clonal complex is not assigned here: it follows from the MLST "
         "sequence type, which Hydra reports separately")

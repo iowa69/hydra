@@ -1,0 +1,935 @@
+"""The analysis both front ends share: inputs -> upstream pipeline -> workbooks.
+
+The GUI and ``HYDRA-Win.exe --cli`` call :func:`analyse` with the same
+arguments; neither has any analysis logic of its own.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import re
+import shutil
+import threading
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+
+from hydra_amr.config import Config, Thresholds
+from hydra_amr.db.manager import DatabaseStore
+from hydra_amr.db.registry import DATABASES
+from hydra_amr.pipeline import Pipeline, RunOptions
+from hydra_amr.records import SampleResult
+from hydra_amr.typing.lineage import esbl_alleles
+from hydra_amr.utils import HydraError, cpu_count
+
+from . import (APP_NAME, REPO_URL, __version__, calls, databases, excel, mashlite, netfetch,
+               runtime, winsafe)
+
+LOG = logging.getLogger("hydra")
+
+FASTA_SUFFIXES = (".fasta", ".fa", ".fna", ".fas")
+COMPRESSED = (".gz",)
+FASTQ_SUFFIXES = (".fastq", ".fq")
+READ_COMPRESSED = (".gz", ".bz2", ".xz", ".zst")
+
+#: progress(fraction or None for "busy", message)
+ProgressFn = Callable[[float | None, str], None]
+
+SPECIES_NOTE = ("Species: Mash distance to Kleborate's Enterobacterales sketch (as upstream "
+                f"Hydra) and to {APP_NAME}'s clinical sketch of "
+                f"{databases.clinical_sketch_summary().get('species', 0)} other species "
+                "(NCBI RefSeq), "
+                f"computed by {APP_NAME}'s built-in re-implementation of 'mash dist' because "
+                "Mash has no Windows build. A genome within neither (distance 0.05 or more) is "
+                "named from its MLST scheme.")
+READS_NOTE = (f"{APP_NAME} analyses assemblies (FASTA) only: reads (FASTQ) and "
+              "heteroresistance analysis are not part of the Windows version.")
+
+
+# ------------------------------------------------------------------- inputs
+def _strip(name: str, suffixes: Sequence[str]) -> str:
+    for suffix in suffixes:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def is_fasta_name(path: Path | str) -> bool:
+    name = _strip(Path(path).name.lower(), COMPRESSED)
+    return name.endswith(FASTA_SUFFIXES)
+
+
+def is_fastq_name(path: Path | str) -> bool:
+    name = _strip(Path(path).name.lower(), READ_COMPRESSED)
+    return name.endswith(FASTQ_SUFFIXES)
+
+
+@dataclass
+class Intake:
+    """What a set of dropped/selected paths contains."""
+
+    assemblies: list[Path] = field(default_factory=list)
+    #: FASTQ read files: never analysed, reported back to the user.
+    fastq: list[Path] = field(default_factory=list)
+    #: Files named explicitly that are neither FASTA nor FASTQ. Other files
+    #: inside a dropped folder are ignored without comment.
+    other: list[Path] = field(default_factory=list)
+    missing: list[Path] = field(default_factory=list)
+
+    def rejection_message(self) -> str:
+        """One sentence (or two) about what was not added, or ''."""
+        parts = []
+        n = len(self.fastq)
+        if n:
+            parts.append(f"{n} FASTQ read file{'s were' if n != 1 else ' was'} not added. "
+                         f"{APP_NAME} analyses assembled genomes (FASTA) only; reads are not "
+                         "analysed by the Windows version. Assemble the reads first, or use "
+                         "the hydra command on Linux or macOS for read analysis.")
+        n = len(self.other)
+        if n:
+            parts.append(f"{n} other file{'s were' if n != 1 else ' was'} not added: not a FASTA "
+                         "assembly (.fasta .fa .fna .fas, optionally .gz).")
+        n = len(self.missing)
+        if n:
+            parts.append(f"{n} path{'s' if n != 1 else ''} could not be found.")
+        return " ".join(parts)
+
+
+def scan_inputs(paths: Iterable[Path | str]) -> Intake:
+    """Files and folders -> assemblies, plus what was left out (folders recurse)."""
+    intake = Intake()
+    seen: set[str] = set()
+
+    def add(bucket: list[Path], path: Path) -> None:
+        key = os.path.normcase(str(path.resolve()))
+        if key not in seen:
+            seen.add(key)
+            bucket.append(path)
+
+    for raw in paths:
+        path = Path(raw)
+        if path.is_dir():
+            for child in sorted(path.rglob("*")):
+                if not child.is_file():
+                    continue
+                if is_fasta_name(child):
+                    add(intake.assemblies, child)
+                elif is_fastq_name(child):
+                    add(intake.fastq, child)
+        elif path.is_file():
+            if is_fasta_name(path):
+                add(intake.assemblies, path)
+            elif is_fastq_name(path):
+                add(intake.fastq, path)
+            else:
+                add(intake.other, path)
+        else:
+            intake.missing.append(path)
+    return intake
+
+
+def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
+    """Files and folders -> assembly files, logging whatever was left out."""
+    intake = scan_inputs(paths)
+    if intake.fastq:
+        LOG.warning("not analysing %d FASTQ read file(s) (%s%s): %s analyses assemblies "
+                    "only", len(intake.fastq), ", ".join(p.name for p in intake.fastq[:3]),
+                    ", ..." if len(intake.fastq) > 3 else "", APP_NAME)
+    for path in intake.other:
+        LOG.warning("skipping %s: not a FASTA assembly (.fasta/.fa/.fna/.fas[.gz])", path.name)
+    for path in intake.missing:
+        LOG.warning("skipping %s: no such file or folder", path)
+    return intake.assemblies
+
+
+_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+             *(f"LPT{i}" for i in range(1, 10))}
+#: Names already used in the results folder by the run itself.
+_TAKEN_BY_RUN = {"cumulative_results.xlsx", "hydra-win.log"}
+
+
+def genome_name(path: Path | str) -> str:
+    """A file-system-safe genome name from an assembly file name."""
+    name = Path(path).name
+    for suffix in COMPRESSED:
+        if name.lower().endswith(suffix):
+            name = name[: -len(suffix)]
+    for suffix in FASTA_SUFFIXES:
+        if name.lower().endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    if not name:
+        name = "genome"
+    if name.upper().split(".")[0] in _RESERVED:
+        name = f"_{name}"
+    return name[:100]
+
+
+@dataclass(frozen=True)
+class Genome:
+    """One assembly in a run and the name its folder and workbook get."""
+
+    name: str
+    path: Path
+    #: The name derived from the file before de-duplication.
+    base: str
+
+    @property
+    def renamed(self) -> bool:
+        return self.name != self.base
+
+
+def plan_genomes(files: Sequence[Path | str]) -> list[Genome]:
+    """Name every assembly; a name already taken gets ``_2``, ``_3`` ...
+
+    Names are compared case-insensitively because Windows folders are.
+    """
+    planned: list[Genome] = []
+    taken: set[str] = set(_TAKEN_BY_RUN)
+    for path in files:
+        base = genome_name(path)
+        name = base
+        n = 2
+        while name.lower() in taken:
+            name = f"{base}_{n}"
+            n += 1
+        taken.add(name.lower())
+        planned.append(Genome(name=name, path=Path(path), base=base))
+    return planned
+
+
+def name_genomes(files: Sequence[Path]) -> dict[str, Path]:
+    return {g.name: g.path for g in plan_genomes(files)}
+
+
+# ----------------------------------------------------------------- settings
+class SettingsError(ValueError):
+    """A setting the user typed cannot be used; the message says why."""
+
+
+AUTO_WORDS = ("", "auto", "automatic", "default")
+#: Upstream's global nucleotide defaults (hydra_amr.config.Thresholds).
+DEFAULT_IDENTITY = Thresholds().min_identity
+DEFAULT_COVERAGE = Thresholds().min_coverage
+MAX_THREADS = 256
+
+
+def parse_percent(text, label: str) -> float | None:
+    """'' / 'Automatic' -> None, otherwise a number from 0 to 100 (upstream's range)."""
+    if text is None:
+        return None
+    if isinstance(text, (int, float)):
+        value = float(text)
+    else:
+        cleaned = str(text).strip().rstrip("%").strip()
+        if cleaned.lower() in AUTO_WORDS:
+            return None
+        try:
+            value = float(cleaned.replace(",", "."))
+        except ValueError:
+            raise SettingsError(f"{label} must be a number from 0 to 100, or Automatic "
+                                f"(got {str(text).strip()!r})") from None
+    if math.isnan(value) or not 0.0 <= value <= 100.0:
+        raise SettingsError(f"{label} must be between 0 and 100% (got {value:g})")
+    if 0.0 < value < 1.0:
+        raise SettingsError(f"{label} is a percentage: {value:g} would mean {value:g}%. "
+                            f"For {100 * value:g}%, enter {100 * value:g}")
+    return value
+
+
+def parse_threads(text) -> int | None:
+    if text is None:
+        return None
+    cleaned = str(text).strip()
+    if cleaned.lower() in AUTO_WORDS:
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError:
+        raise SettingsError(f"Threads must be a whole number of at least 1, or Automatic "
+                            f"(got {cleaned!r})") from None
+    if not 1 <= value <= MAX_THREADS:
+        raise SettingsError(f"Threads must be between 1 and {MAX_THREADS} (got {value})")
+    return value
+
+
+def _short(db: str) -> str:
+    return {"plasmidfinder": "PlasmidFinder", "ecoh": "EcOH", "ncbi": "NCBI",
+            "card": "CARD", "vfdb": "VFDB", "resfinder": "ResFinder", "argannot": "ARG-ANNOT",
+            "megares": "MEGARes", "ecoli_vf": "E. coli VF"}.get(db, db)
+
+
+def database_defaults(kind: str, dbs: Sequence[str] = databases.SCREEN) -> list[tuple[str, float]]:
+    """Databases whose own cut-off replaces the global one under Automatic."""
+    default = DEFAULT_IDENTITY if kind == "identity" else DEFAULT_COVERAGE
+    out = []
+    for name in dbs:
+        spec = DATABASES.get(name)
+        value = getattr(spec, f"default_{kind}", None) if spec is not None else None
+        if value is not None and float(value) != default:
+            out.append((_short(name), float(value)))
+    return out
+
+
+def automatic_text(kind: str, dbs: Sequence[str] = databases.SCREEN) -> str:
+    """What Automatic means for 'identity' or 'coverage', in upstream's terms."""
+    default = DEFAULT_IDENTITY if kind == "identity" else DEFAULT_COVERAGE
+    special = database_defaults(kind, dbs)
+    text = f"{default:g}%"
+    if special:
+        text += " (" + ", ".join(f"{name} {value:g}%" for name, value in special) + ")"
+    return text
+
+
+def explain_automatic() -> str:
+    """The window's explanation of Automatic, built from upstream's own values."""
+    t = Thresholds()
+    stricter = {}
+    for kind in ("identity", "coverage"):
+        for name, value in database_defaults(kind):
+            stricter.setdefault(name, []).append(f"{value:g}% {kind}")
+    special = "; ".join(f"{name} {' and '.join(parts)}" for name, parts in stricter.items())
+    return (f"Automatic uses upstream Hydra's own thresholds: a gene hit must reach "
+            f"{t.min_identity:g}% identity over {t.min_coverage:g}% of the reference gene, "
+            f"except where a database sets a stricter default ({special}). A value you enter "
+            "replaces these for every nucleotide database, exactly like upstream's "
+            "--min-identity / --min-coverage. The AMRFinderPlus protein search keeps "
+            "AMRFinderPlus's own rule: the curated cut-off NCBI sets for each gene family "
+            f"({t.protein_min_identity:g}% identity where it sets none) over "
+            f"{t.protein_min_coverage:g}% of the protein, and a gene is named by its allele "
+            "only on an exact match. Point mutations and MLST/typing keep their own rules. "
+            "Threads change speed, never results. Under Automatic the Summary "
+            f"counts an AMR gene only as a confident call: >= {calls.CONFIDENT_IDENTITY:g}% "
+            f"identity (the family's curated cut-off in the protein search) over >= "
+            f"{calls.CONFIDENT_COVERAGE:g}% of the gene, complete, and only where the "
+            "AMRFinderPlus protein search calls it too: a gene only other catalogues report "
+            "is listed apart, not counted; every other hit is listed as 'to check' with the "
+            "reason. These are the rules AMRFinderPlus itself applies. If you change what "
+            "counts, every workbook says so.")
+
+
+#: The nucleotide databases of resistance genes, whose search follows the
+#: counting rule (see Settings.cutoff). Virulence, plasmid and serotype
+#: databases keep their own cut-offs.
+AMR_DATABASES = ("ncbi", "card", "resfinder", "argannot", "megares")
+NUCLEOTIDE = tuple(name for name in databases.SCREEN if name != "protein")
+MAX_CONTIG_LENGTH = 1_000_000
+
+#: Database cut-offs other widely used tools apply, as (identity, coverage).
+#: Automatic's own are ResFinder's (80/60) and PlasmidFinder's web service's
+#: (95/60). Sources: docs/how-it-works.md, "Settings".
+PRESETS = {
+    "Automatic (recommended)": (None, None),
+    "abricate (80% / 80%)": (80.0, 80.0),
+    "staramr (98% / 60%)": (98.0, 60.0),
+}
+CUSTOM_PRESET = "Custom"
+
+
+def parse_length(text) -> int | None:
+    """'' / 'Automatic' -> None, otherwise a contig length in bases."""
+    cleaned = str(text if text is not None else "").strip()
+    if cleaned.lower() in AUTO_WORDS:
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError:
+        value = -1
+    if not 0 <= value <= MAX_CONTIG_LENGTH:
+        raise SettingsError(f"Shortest contig must be a whole number of bases from 0 to "
+                            f"{MAX_CONTIG_LENGTH}, or Automatic (got {cleaned!r})")
+    return value
+
+
+#: Percentage settings: Settings field -> the name messages and workbooks use.
+PERCENT_LABELS = {
+    "min_identity": "Minimum identity", "min_coverage": "Minimum coverage",
+    "gene_identity": "Counted gene: identity", "gene_coverage": "Counted gene: coverage",
+    "partial_coverage": "Partial gene: coverage",
+    "mutation_identity": "Point mutation: identity",
+    "mutation_coverage": "Point mutation: coverage",
+}
+
+
+@dataclass
+class Settings:
+    """User-adjustable options; ``None`` means Automatic.
+
+    Automatic is what the standard tools do, not a number of HYDRA-Win's own:
+    NCBI AMRFinderPlus's rules decide which genes count, and each database is
+    searched at the cut-off its own tool uses. A setting left Automatic follows
+    the ones that are set: see :meth:`cutoff` and :meth:`resolved`.
+    """
+
+    #: Search cut-offs for every nucleotide database.
+    min_identity: float | None = None
+    min_coverage: float | None = None
+    threads: int | None = None
+    #: What a gene must reach to be counted (``amrfinder -i``, and its 90%
+    #: "complete" coverage).
+    gene_identity: float | None = None
+    gene_coverage: float | None = None
+    #: Also count genes AMRFinderPlus does not report.
+    count_other: bool = False
+    #: Least coverage at which a protein match is listed as partial
+    #: (``amrfinder -c``).
+    partial_coverage: float | None = None
+    mutation_identity: float | None = None
+    mutation_coverage: float | None = None
+    #: Contigs shorter than this (bases) are not searched.
+    min_contig: int | None = None
+    #: database -> (identity, coverage) for that database alone.
+    per_database: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, identity="", coverage="", threads="", gene_identity="", gene_coverage="",
+              count_other=False, partial_coverage="", mutation_identity="",
+              mutation_coverage="", min_contig="", per_database=None) -> Settings:
+        def percent(name, text):
+            return parse_percent(text, PERCENT_LABELS[name])
+        own = {}
+        for name, (own_identity, own_coverage) in (per_database or {}).items():
+            if name not in NUCLEOTIDE:
+                raise SettingsError(f"no database called {name!r}; the databases with a cut-off "
+                                    f"of their own are {', '.join(NUCLEOTIDE)}")
+            pair = (parse_percent(own_identity, f"{_short(name)} identity"),
+                    parse_percent(own_coverage, f"{_short(name)} coverage"))
+            if pair != (None, None):
+                own[name] = pair
+        settings = cls(min_identity=percent("min_identity", identity),
+                       min_coverage=percent("min_coverage", coverage),
+                       threads=parse_threads(threads),
+                       gene_identity=percent("gene_identity", gene_identity),
+                       gene_coverage=percent("gene_coverage", gene_coverage),
+                       count_other=bool(count_other),
+                       partial_coverage=percent("partial_coverage", partial_coverage),
+                       mutation_identity=percent("mutation_identity", mutation_identity),
+                       mutation_coverage=percent("mutation_coverage", mutation_coverage),
+                       min_contig=parse_length(min_contig), per_database=own)
+        settings.check()
+        return settings
+
+    def check(self) -> None:
+        """Values that are each valid but contradict one another."""
+        if self.partial_coverage is not None \
+                and self.partial_coverage > self.resolved("gene_coverage"):
+            raise SettingsError(
+                f"{PERCENT_LABELS['partial_coverage']} ({self.partial_coverage:g}%) cannot be "
+                f"above the coverage of a counted gene ({self.resolved('gene_coverage'):g}%)")
+
+    @property
+    def automatic(self) -> bool:
+        """Whether every setting that can change a result is Automatic."""
+        return replace(self, threads=None) == Settings()
+
+    def resolved_threads(self) -> int:
+        return self.threads or cpu_count()
+
+    def resolved(self, name: str) -> float:
+        """The value *name* takes, whether set or Automatic."""
+        value = getattr(self, name)
+        if value is not None:
+            return value
+        t = Thresholds()
+        if name == "partial_coverage":
+            # Never above the counting rule: a gene that counts must be found.
+            return min(t.protein_partial_coverage, self.resolved("gene_coverage"))
+        return {"min_identity": t.min_identity, "min_coverage": t.min_coverage,
+                "gene_identity": calls.CONFIDENT_IDENTITY,
+                "gene_coverage": calls.CONFIDENT_COVERAGE,
+                "mutation_identity": t.mutation_min_identity,
+                "mutation_coverage": t.mutation_min_coverage, "min_contig": 0}[name]
+
+    def cutoff(self, database: str, kind: str) -> tuple[float, str]:
+        """(value, where it comes from) for one nucleotide database.
+
+        In order: its own value, the value for every database, its Automatic
+        default. That default drops with the counting rule: counting genes from
+        70% identity is pointless if the search stops at 80%.
+        """
+        index = ("identity", "coverage").index(kind)
+        own = self.per_database.get(database, (None, None))[index]
+        if own is not None:
+            return own, "own"
+        shared = (self.min_identity, self.min_coverage)[index]
+        if shared is not None:
+            return shared, "all"
+        spec = DATABASES.get(database)
+        default = getattr(spec, f"default_{kind}", None) if spec is not None else None
+        value = float(default) if default is not None else (DEFAULT_IDENTITY,
+                                                            DEFAULT_COVERAGE)[index]
+        counted = (self.gene_identity, self.gene_coverage)[index]
+        if database in AMR_DATABASES and counted is not None and counted < value:
+            return counted, "counted"
+        return value, "automatic"
+
+    def bar(self) -> calls.Bar:
+        """What a gene must reach to be counted."""
+        return calls.Bar(identity=self.gene_identity, coverage=self.resolved("gene_coverage"),
+                         other_catalogues=self.count_other)
+
+    def thresholds(self) -> Thresholds:
+        """The engine's thresholds; all Automatic, exactly upstream's own."""
+        thresholds = Thresholds()
+        for name, target in (("min_identity", "min_identity"), ("min_coverage", "min_coverage"),
+                             ("mutation_identity", "mutation_min_identity"),
+                             ("mutation_coverage", "mutation_min_coverage")):
+            value = getattr(self, name)
+            if value is not None:
+                thresholds.set_explicit(target, value)
+        # The counting rule itself is applied by calls.judge. The search is only
+        # ever loosened to meet it: tightened, it would drop the genes that fall
+        # short instead of leaving them to be listed to check.
+        if self.gene_identity is not None:
+            thresholds.protein_identity_cap = self.gene_identity
+        if self.gene_coverage is not None:
+            for target in ("protein_min_coverage", "partial_coverage"):
+                thresholds.set_explicit(target, min(getattr(thresholds, target),
+                                                    self.gene_coverage))
+        if self.partial_coverage is not None or self.gene_coverage is not None:
+            thresholds.set_explicit("protein_partial_coverage", self.resolved("partial_coverage"))
+        for name in NUCLEOTIDE:
+            pair = tuple(value if source in ("own", "counted") else None
+                         for value, source in (self.cutoff(name, "identity"),
+                                               self.cutoff(name, "coverage")))
+            if pair != (None, None):
+                thresholds.per_database[name] = pair
+        try:
+            thresholds.validate()
+        except HydraError as exc:
+            raise SettingsError(str(exc)) from None
+        return thresholds
+
+    def changed(self) -> list[str]:
+        """'counted genes ≥ 95% identity', ... for each setting not Automatic."""
+        out = []
+        for name, text in (("gene_identity", "counted genes ≥ {:g}% identity"),
+                           ("gene_coverage", "counted genes ≥ {:g}% coverage"),
+                           ("partial_coverage", "partial genes ≥ {:g}% coverage"),
+                           ("mutation_identity", "mutations ≥ {:g}% identity"),
+                           ("mutation_coverage", "mutations ≥ {:g}% coverage"),
+                           ("min_contig", "contigs ≥ {:g} bp")):
+            value = getattr(self, name)
+            if value is not None:
+                out.append(text.format(value))
+        if self.count_other:
+            out.append("other catalogues' genes counted")
+        for name, pair in self.per_database.items():
+            out.append(f"{_short(name)} " + " / ".join(
+                "Automatic" if v is None else f"{v:g}%" for v in pair))
+        return out
+
+    def summary(self) -> str:
+        def show(value, unit="%"):
+            return "Automatic" if value is None else f"{value:g}{unit}"
+        threads = (f"Automatic ({cpu_count()})" if self.threads is None else str(self.threads))
+        return " · ".join([f"identity {show(self.min_identity)}",
+                           f"coverage {show(self.min_coverage)}", *self.changed(),
+                           f"threads {threads}"])
+
+    def cli_flags(self) -> list[str]:
+        """The equivalent upstream ``hydra run`` flags."""
+        flags = []
+        for name, flag in (("min_identity", "--min-identity"),
+                           ("min_coverage", "--min-coverage"),
+                           ("min_contig", "--min-contig-length")):
+            value = getattr(self, name)
+            if value is not None:
+                flags += [flag, f"{value:g}"]
+        return flags
+
+    def describe(self, dbs: Sequence[str] = databases.SCREEN) -> dict[str, str]:
+        """Rows for the workbooks' Summary sheets: what was actually used."""
+        def threshold(value, kind):
+            if value is None:
+                return f"Automatic: {automatic_text(kind, dbs)}"
+            return (f"{value:g}% (set by user; applies to every nucleotide database, "
+                    f"replacing the database defaults)")
+
+        def one(name, automatic):
+            value = getattr(self, name)
+            return (f"Automatic: {automatic}" if value is None else f"{value:g}% (set by user)")
+        threads = (f"{cpu_count()} (Automatic: all CPU cores)" if self.threads is None
+                   else f"{self.threads} (set by user)")
+        flags = " ".join(self.cli_flags()) or "none (upstream defaults)"
+        # Upstream has no flag for these, so the line above would mislead alone.
+        beyond = [text for name, text in (
+            ("gene_identity", "counted-gene identity"),
+            ("gene_coverage", "counted-gene coverage"),
+            ("count_other", "counting other catalogues' genes"),
+            ("partial_coverage", "partial-gene coverage"),
+            ("mutation_identity", "mutation identity"),
+            ("mutation_coverage", "mutation coverage"),
+            ("per_database", "cut-offs of single databases")) if getattr(self, name)
+            not in (None, False, {})]
+        if beyond:
+            flags += f" (upstream has no flag for: {', '.join(beyond)})"
+        rows = {"Minimum identity (%)": threshold(self.min_identity, "identity"),
+                "Minimum coverage (%)": threshold(self.min_coverage, "coverage"),
+                "Counted gene: identity": one("gene_identity", (
+                    "NCBI's curated cut-off for each gene family, "
+                    f"{calls.CONFIDENT_IDENTITY:g}% where it sets none")),
+                "Counted gene: coverage": one("gene_coverage",
+                                              f"{calls.CONFIDENT_COVERAGE:g}%"),
+                "Genes only other catalogues report": (
+                    "counted (set by user)" if self.count_other
+                    else "Automatic: listed, not counted"),
+                "Partial gene: coverage": one("partial_coverage",
+                                              f"{self.resolved('partial_coverage'):g}%"),
+                "Point mutation: identity / coverage": " / ".join(
+                    f"{self.resolved(n):g}%" + ("" if getattr(self, n) is None
+                                               else " (set by user)")
+                    for n in ("mutation_identity", "mutation_coverage")),
+                "Shortest contig searched": ("Automatic: every contig" if self.min_contig is None
+                                             else f"{self.min_contig} bp (set by user)")}
+        moved = []
+        for name in dbs:
+            if name not in NUCLEOTIDE:
+                continue
+            for kind in ("identity", "coverage"):
+                value, source = self.cutoff(name, kind)
+                if source in ("own", "counted"):
+                    why = "set by user" if source == "own" else "follows the counted-gene rule"
+                    moved.append(f"{_short(name)} {kind} {value:g}% ({why})")
+        if moved:
+            rows["Cut-offs of single databases"] = "; ".join(moved)
+        rows["Threads"] = threads
+        rows["Equivalent upstream flags"] = flags
+        return rows
+
+
+# ----------------------------------------------------------------- progress
+class _BlastProgress:
+    """Turns the stream of BLAST calls into a progress fraction."""
+
+    def __init__(self, expected: int, progress: Callable[[float, str], None] | None,
+                 start: float, stop: float):
+        self.expected = max(1, expected)
+        self.done = 0
+        self.progress = progress
+        self.start = start
+        self.stop = stop
+
+    def __call__(self, cmd: list[str]) -> None:
+        program = Path(cmd[0]).stem if cmd else ""
+        if program not in ("blastn", "blastx", "tblastn", "blastp"):
+            return
+        target = ""
+        if "-db" in cmd:
+            db = Path(cmd[cmd.index("-db") + 1].strip('"'))
+            target = db.parent.name if db.parent.name not in ("blast", "") else db.parent.parent.name
+            if db.parent.name == "dna":
+                target = f"{db.stem.replace('_', ' ')} mutation reference"
+        fraction = self.start + (self.stop - self.start) * min(1.0, self.done / self.expected)
+        self.done += 1
+        if self.progress:
+            self.progress(fraction, f"Searching {target or 'reference'} ({program})")
+
+
+# -------------------------------------------------------------- the analysis
+@dataclass
+class GenomeEvent:
+    """Per-genome news for the caller: running (with progress), done or failed."""
+
+    genome: Genome
+    status: str
+    fraction: float = 0.0
+    result: SampleResult | None = None
+    workbook: Path | None = None
+    error: str | None = None
+
+
+GenomeFn = Callable[[GenomeEvent], None]
+
+
+@dataclass
+class AnalysisResult:
+    outdir: Path
+    results: list[SampleResult]
+    workbooks: dict[str, Path]
+    cumulative: Path | None
+    log_path: Path | None
+    databases: list[str]
+    missing_databases: list[str] = field(default_factory=list)
+    genomes: list[Genome] = field(default_factory=list)
+    failed: dict[str, str] = field(default_factory=dict)
+    settings: Settings = field(default_factory=Settings)
+    #: database -> what this run could not do without it (never a negative result).
+    missing_analyses: dict[str, str] = field(default_factory=dict)
+    #: Why Cumulative_results.xlsx could not be written ("" when it was, or was
+    #: not asked for). The genomes' own workbooks are unaffected.
+    cumulative_error: str = ""
+
+
+def ensure_databases(progress: ProgressFn | None = None, offline: bool = False) -> dict[str, str]:
+    """Download whatever first-launch database is missing. Returns failures."""
+    netfetch.install()
+    rt = runtime.prepare()
+    store = DatabaseStore(rt.db_root)
+    try:
+        # An install made before the stop codon was stripped from the protein
+        # references keeps lengths that are one too long, and every protein
+        # coverage is divided by them. The repair is local - the installed
+        # AMRProt.fa is the copy they came from - so it costs no download and
+        # runs once, because a repaired store no longer meets the condition.
+        store.repair_protein_lengths()
+    except (OSError, HydraError) as exc:
+        # A run on slightly biased coverages is better than no run; the next
+        # database download fixes it anyway.
+        LOG.warning("could not repair the protein reference lengths: %s", exc)
+    try:
+        databases.install_clinical_sketch(store)
+    except OSError as exc:
+        # Without it species outside the Enterobacterales are named from
+        # their MLST scheme, as before: worth a warning, never a failed run.
+        LOG.warning("could not install the clinical species sketch: %s", exc)
+    todo = databases.missing(store)
+    if todo:
+        reused = databases.adopt(store, todo, [r for r in runtime.legacy_db_roots()
+                                               if r != rt.db_root])
+        todo = [name for name in todo if name not in reused]
+    organism_todo = databases.organism_missing(store)
+    if not todo and not organism_todo:
+        return {}
+    if offline:
+        skipped = todo + [f"typing-{k}" for k in organism_todo]
+        LOG.warning("offline mode: not downloading %s", ", ".join(skipped))
+        return {name: "offline" for name in skipped}
+    failures: dict[str, str] = {}
+    if todo:
+        LOG.info("first launch: downloading %d database(s): %s",
+                 len(todo), ", ".join(todo))
+        failures.update(databases.install(store, todo, progress=progress))
+    if organism_todo:
+        # The organism typing data the zip may not carry: the Ridom spa
+        # database, hicap's GPL-3.0 cap set and ShigEiFinder's gene sets. The
+        # PubMLST data is in the zip now - its terms permit redistributing the
+        # pre-2025 snapshot an anonymous download returns. Each module fetches
+        # and verifies its own.
+        LOG.info("first launch: downloading organism typing data for %s",
+                 ", ".join(organism_todo))
+        failures.update({f"typing-{k}": reason for k, reason in
+                         databases.install_organisms(store, organism_todo,
+                                                     progress=progress).items()})
+    return failures
+
+
+def _run_info(store: DatabaseStore, used: Sequence[str], missing: Sequence[str],
+              config: Config, settings: Settings) -> excel.RunInfo:
+    installed = store.installed()
+    db_text = ", ".join(f"{name} ({databases.version_text(name, installed.get(name, {}))})"
+                        for name in list(used) + [n for n in ("pubmlst", "lineage", "species", "sccmec")
+                                                  if store.is_installed(n)])
+    t = config.thresholds
+    if settings.min_identity is None and settings.min_coverage is None:
+        nucleotide = (f"nucleotide >= {t.min_identity:g}% identity / {t.min_coverage:g}% "
+                      "coverage (per-database defaults apply)")
+    else:
+        identity = (automatic_text("identity", used) if settings.min_identity is None
+                    else f"{t.min_identity:g}% (set by user)")
+        coverage = (automatic_text("coverage", used) if settings.min_coverage is None
+                    else f"{t.min_coverage:g}% (set by user)")
+        nucleotide = (f"nucleotide >= {identity} identity / {coverage} coverage; a value set "
+                      "by the user applies to every nucleotide database")
+    thresholds = (f"{nucleotide}; protein: NCBI's curated identity cut-off for each gene "
+                  f"family ({t.protein_min_identity:g}% where it sets none) / "
+                  f"{t.protein_min_coverage:g}% coverage"
+                  + (", as AMRFinderPlus applies it" if t.protein_min_coverage >= 90
+                     else ", lowered from the 90% AMRFinderPlus applies to match "
+                          "the coverage set by the user") + "; "
+                  ) + (
+                  "" if settings.gene_identity is None else
+                  f"no family's cut-off above the {settings.gene_identity:g}% set by user; ") + (
+                  "point mutations >= "
+                  f"{t.mutation_min_identity:g}% / {t.mutation_min_coverage:g}%; "
+                  "AMRFinderPlus --plus elements on. Confident call (counted on the "
+                  f"Summary): {calls.rule_text(settings.bar())}")
+    return excel.RunInfo(
+        app_version=__version__,
+        upstream=f"Hydra {__version__} ({REPO_URL})",
+        date=time.strftime("%Y-%m-%d %H:%M:%S"),
+        databases=db_text,
+        missing_databases=", ".join(missing),
+        thresholds=thresholds,
+        notes=f"{SPECIES_NOTE} {READS_NOTE}",
+        settings=settings.describe(used),
+        missing_analyses=databases.missing_analyses(store),
+    )
+
+
+def analyse(inputs: Sequence[Path | str], outdir: Path | str, *, cumulative: bool = False,
+            threads: int | None = None, offline: bool = False,
+            progress: ProgressFn | None = None, keep_temp: bool = False,
+            settings: Settings | None = None, on_genome: GenomeFn | None = None) -> AnalysisResult:
+    """Run the full assembly analysis and write the workbooks.
+
+    Genomes are analysed one after another, each with upstream's pipeline, so
+    *on_genome* hears about each one as it starts, progresses and finishes, and
+    a genome that fails does not take the others with it.
+    """
+    settings = settings or Settings()
+    if threads is not None:
+        settings = replace(settings, threads=threads)
+    settings.thresholds()  # validate before anything slow happens
+    rt = runtime.prepare()
+    mashlite.install()
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    log_path = outdir / "hydra-win.log"
+    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s %(message)s",
+                                                "%Y-%m-%d %H:%M:%S"))
+    file_handler.setLevel(logging.INFO)
+    LOG.addHandler(file_handler)
+    try:
+        return _analyse(rt, inputs, outdir, cumulative, settings, offline, progress, keep_temp,
+                        log_path, on_genome)
+    finally:
+        LOG.removeHandler(file_handler)
+        file_handler.close()
+
+
+def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, offline, progress,
+             keep_temp, log_path, on_genome) -> AnalysisResult:
+    def report(fraction, message):
+        if progress:
+            progress(fraction, message)
+
+    def notify(event: GenomeEvent) -> None:
+        if on_genome:
+            on_genome(event)
+
+    LOG.info("%s %s", APP_NAME, __version__)
+    files = expand_inputs(inputs)
+    if not files:
+        raise HydraError("no FASTA assemblies found among the inputs "
+                         "(.fasta, .fa, .fna, .fas, optionally .gz)")
+    genomes = plan_genomes(files)
+    LOG.info("%d assembl%s: %s", len(genomes), "y" if len(genomes) == 1 else "ies",
+             ", ".join(g.name for g in genomes))
+    for g in genomes:
+        if g.renamed:
+            LOG.warning("%s: another assembly is already called %s; this one is written as %s",
+                        g.path.name, g.base, g.name)
+
+    failures = ensure_databases(progress=lambda f, m: report(None, m), offline=offline)
+    store = DatabaseStore(rt.db_root)
+    databases.require_core(store)
+    used = [name for name in databases.SCREEN if store.is_installed(name)]
+    missing = [name for name in databases.ALL if not store.is_installed(name)]
+    if missing:
+        LOG.warning("databases not available for this run: %s%s", ", ".join(missing),
+                    "" if not failures else " (download failed; they are retried next run)")
+        for name, impact in databases.missing_analyses(store).items():
+            LOG.warning("not performed (%s missing): %s", name, impact)
+    LOG.info("screening against: %s", ", ".join(used))
+    organism_rows = databases.organism_status(store)
+    ready = [r["title"] for r in organism_rows if r["installed"] and not r["missing"]]
+    partial = [f"{r['title']} (without {', '.join(r['missing'])})"
+               for r in organism_rows if r["installed"] and r["missing"]]
+    absent = [r["title"] for r in organism_rows if not r["installed"]]
+    LOG.info("organism typing available for: %s", ", ".join(ready) or "nothing")
+    if partial:
+        LOG.info("organism typing partly available: %s; the calls that need the "
+                 "missing data read 'not determined'", "; ".join(partial))
+    if absent:
+        # Not a warning: it only matters if a genome in this run is that
+        # organism, and the pipeline records that against the sample itself.
+        LOG.info("organism typing data not installed for: %s", ", ".join(absent))
+
+    config = Config(db_dir=rt.db_root, threads=settings.resolved_threads(), plus=True,
+                    auto_organism=True, keep_temp=keep_temp, thresholds=settings.thresholds())
+    LOG.info("settings: %s", settings.summary())
+    options = RunOptions(databases=used, mlst=True, typing=True, protein=True,
+                         point_mutations=True, reads_genes=False, reads_mlst=False,
+                         reads_variants=False, heteroresistance=False, assemble_reads=False,
+                         min_contig_length=settings.min_contig or 0)
+    info = _run_info(store, used, missing, config, settings)
+    pipeline = Pipeline(config, store, options)
+
+    run_id = f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{threading.get_ident() % 10000}"
+    workdir = rt.work_root / run_id
+    nucl = [n for n in used if n != "protein"]
+    total = len(genomes)
+    tail = 0.04 if cumulative and total > 1 else 0.0
+    span = (0.98 - 0.02 - tail) / total
+    results: list[SampleResult] = []
+    workbooks: dict[str, Path] = {}
+    failed: dict[str, str] = {}
+    try:
+        for index, genome in enumerate(genomes):
+            start = 0.02 + span * index
+            prefix = f"[{index + 1}/{total}] {genome.name}: " if total > 1 else f"{genome.name}: "
+
+            def step(fraction, message, genome=genome, start=start, prefix=prefix):
+                report(fraction, prefix + message)
+                notify(GenomeEvent(genome, "running", fraction=(fraction - start) / span))
+
+            notify(GenomeEvent(genome, "running"))
+            report(start, prefix + "preparing")
+            tracker = _BlastProgress(expected=len(nucl) + 6, progress=step, start=start,
+                                     stop=start + 0.92 * span)
+            winsafe.add_listener(tracker)
+            try:
+                [result] = pipeline.run({genome.name: genome.path}, {}, workdir / f"g{index}")
+                result.hydra_win_bar = settings.bar()
+                excel.score_counted_genes(result, esbl_alleles(store.root))
+                step(start + 0.95 * span, f"writing {genome.name}.xlsx")
+                path = outdir / genome.name / f"{genome.name}.xlsx"
+                excel.write_genome_workbook(result, path, info, databases=databases.SCREEN)
+            except Exception as exc:  # noqa: BLE001 - one bad genome must not stop the rest
+                LOG.error("%s failed: %s", genome.name, exc)
+                LOG.debug("traceback", exc_info=True)
+                failed[genome.name] = str(exc) or type(exc).__name__
+                notify(GenomeEvent(genome, "failed", error=failed[genome.name]))
+                continue
+            finally:
+                winsafe.remove_listener(tracker)
+                if not keep_temp:
+                    shutil.rmtree(workdir / f"g{index}", ignore_errors=True)
+            results.append(result)
+            workbooks[genome.name] = path
+            primary = [h for h in result.hits if h.primary]
+            LOG.info("wrote %s", path)
+            LOG.info("%s: %s, %s ST%s, %d primary calls", result.sample, result.species.name,
+                     result.mlst.scheme, result.mlst.sequence_type, len(primary))
+            LOG.info("%s: point mutations / disruptions: %s", result.sample,
+                     "; ".join(excel.mutation_lines(result)) or "none")
+            LOG.info("%s: organism typing: %s", result.sample,
+                     excel.typing_headline(result) or "no organism module applies "
+                     "to this species")
+            notify(GenomeEvent(genome, "done", fraction=1.0, result=result, workbook=path))
+    finally:
+        if not keep_temp:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    cumulative_path, cumulative_error = None, ""
+    if cumulative:
+        if len(results) > 1:
+            report(0.98 - tail / 2, "Writing Cumulative_results.xlsx")
+            # Upstream orders samples by name; so does the comparison workbook.
+            ordered = sorted(results, key=lambda r: r.sample)
+            target = outdir / "Cumulative_results.xlsx"
+            try:
+                cumulative_path = excel.write_cumulative_workbook(ordered, target, info)
+                LOG.info("wrote %s", cumulative_path)
+            except OSError as exc:
+                # Most often the last run's file, still open in Excel. Every
+                # genome is analysed and written by now: do not lose the run.
+                cumulative_error = (f"{target.name} was NOT updated ({exc.strerror or exc}). If "
+                                    "it is open in Excel, close it and run again")
+                LOG.error("%s", cumulative_error)
+        else:
+            LOG.info("Cumulative_results needs more than one analysed genome; skipped")
+    if failed:
+        LOG.warning("%d of %d genome(s) failed: %s", len(failed), total, ", ".join(failed))
+    report(1.0, "Done" if not failed else f"Done, {len(failed)} of {total} failed")
+    return AnalysisResult(outdir=outdir, results=results, workbooks=workbooks,
+                          cumulative=cumulative_path, log_path=log_path, databases=used,
+                          missing_databases=missing, genomes=genomes, failed=failed,
+                          settings=settings, missing_analyses=dict(info.missing_analyses),
+                          cumulative_error=cumulative_error)

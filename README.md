@@ -16,12 +16,30 @@
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> ·
+  <a href="#download">Download</a> ·
+  <a href="docs/windows.md">Windows guide</a> ·
+  <a href="#install">Command line</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#flags">Flags</a> ·
   <a href="#outputs">Outputs</a> ·
   <a href="#how-it-was-measured">Validation</a>
 </p>
+
+## Download
+
+Everything is on one page, **[the latest release](https://github.com/iowa69/hydra/releases/latest)**,
+and every file there has the same version and the same analysis engine.
+
+| For | Download | How to start |
+|---|---|---|
+| **Windows**, a window with drag and drop, no installation | [**HYDRA-Win-windows-x64.zip**](https://github.com/iowa69/hydra/releases/latest/download/HYDRA-Win-windows-x64.zip) (about 100 MB) | Unzip, double-click `HYDRA-Win.exe`. [Windows guide](docs/windows.md) |
+| **Linux and macOS**, the `hydra` command | [hydra_amr-1.5.0-py3-none-any.whl](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0-py3-none-any.whl) | [Install it with conda and pip](#install) |
+| **Source** | [hydra_amr-1.5.0.tar.gz](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0.tar.gz) | |
+
+Windows analyses assemblies (FASTA) and writes Excel workbooks. The `hydra` command also
+analyses raw reads (FASTQ) and writes TSV, JSON, HTML and Excel.
+
+<p align="center"><a href="docs/windows.md"><img src="docs/screenshots/window-6-finished.png" alt="HYDRA-Win with finished results" width="820"></a></p>
 
 ---
 
@@ -58,6 +76,10 @@ Measured on **2933 published *Klebsiella* genomes** whose sequence type was reco
 
 <!-- METRICS:END -->
 
+These figures were measured with Hydra 1.4.0. The engine in 1.5.0 counts and names genes by
+AMRFinderPlus's own rules and corrects several calls
+([what changed](docs/engine-changes.txt)), and the cohort has not been re-run with it.
+
 Every number above is generated from `analysis/metrics.json` by
 `sync_readme.py`, which the test suite re-runs with `--check`: a hand-edited
 figure in this table fails the build. How each was measured is in
@@ -65,11 +87,13 @@ figure in this table fails the build. How each was measured is in
 
 ## Install
 
+The `hydra` command, for Linux and macOS. On Windows, use the [zip](#download).
+
 ```bash
 conda create -n hydra -c conda-forge -c bioconda \
     python=3.11 pip blast minimap2 samtools mash pysam pandas numpy scipy openpyxl
 conda activate hydra
-pip install https://github.com/iowa69/hydra/archive/refs/tags/v1.4.0.tar.gz
+pip install https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0-py3-none-any.whl
 
 hydra db download     # genes, mutations, every PubMLST scheme, SCCmec, lineage, sketches
 hydra db check        # verify everything loads
@@ -447,6 +471,12 @@ redundant databases.
 Full detail, every comparator and every sample screened:
 **[docs/VALIDATION.md](docs/VALIDATION.md)** ·
 **[docs/validation_klebsiella_samples.tsv](docs/validation_klebsiella_samples.tsv)**
+
+## Development
+
+One repository holds the engine and command line (`src/hydra_amr`) and the Windows
+application (`src/hydra_win`). A `v*` tag builds and checks both, then publishes them
+together: see [Building and testing](docs/building.md).
 
 ## Licence
 

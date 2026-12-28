@@ -436,7 +436,8 @@ def test_frameshift_detected_when_alignments_change_reading_frame():
     """
     def hsp(qstart, qend, sstart, send, pident=99.7):
         return SimpleNamespace(qstart=qstart, qend=qend, sstart=sstart, send=send,
-                               qlen=5_000_000, pident=pident, slen=359)
+                               qlen=5_000_000, pident=pident, slen=359,
+                               strand="+")
 
     head = hsp(3_570_610, 3_570_693, 1, 28, 100.0)
     tail = hsp(3_570_690, 3_571_685, 28, 359)
@@ -447,7 +448,8 @@ def test_frameshift_detected_when_alignments_change_reading_frame():
 def test_intact_gene_in_one_frame_is_not_frameshifted():
     def hsp(qstart, qend, sstart, send):
         return SimpleNamespace(qstart=qstart, qend=qend, sstart=sstart, send=send,
-                               qlen=5_000_000, pident=99.0, slen=359)
+                               qlen=5_000_000, pident=99.0, slen=359,
+                               strand="+")
 
     assert frameshifted([hsp(1_000, 1_080, 1, 27),
                          hsp(1_081, 2_074, 28, 359)], 359) is False
@@ -457,7 +459,8 @@ def test_a_separate_copy_elsewhere_is_not_a_frameshift():
     """Two intact copies far apart may sit in any frames; that is not disruption."""
     def hsp(qstart, qend):
         return SimpleNamespace(qstart=qstart, qend=qend, sstart=1, send=359,
-                               qlen=5_000_000, pident=99.0, slen=359)
+                               qlen=5_000_000, pident=99.0, slen=359,
+                               strand="+")
 
     assert frameshifted([hsp(1_000, 2_077), hsp(900_000, 900_001 + 1076)], 359) is False
 

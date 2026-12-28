@@ -210,25 +210,58 @@ def matrix(results: Sequence[SampleResult], *, rows: str = "sample", columns: st
 
 def _coverage_glyph(hit, width: int = 15) -> str:
     """COVERAGE_MAP: ``=`` where the reference is covered, ``.`` where it is not."""
-    spans, _, total = hit.coverage.rpartition("/")
+    if not hit.coverage or width <= 0:
+        return ""
+    spans, sep, total = hit.coverage.rpartition("/")
+    if not sep:
+        return ""
     try:
         length = int(total)
     except ValueError:
         return ""
     if length <= 0:
         return ""
-    covered = [False] * width
+    # HYDRA-WIN PATCH 16: measure how much of each bin is covered, instead of
+    # testing the single base at its left edge. Sampling one base per bin let a
+    # gene covered 2-1500 of 1500 render ".==============": one missing base at
+    # position 1 blanked the first hundred, and an alignment shorter than a bin
+    # that fell between two sampled positions vanished from the map entirely.
+    intervals: list[tuple[float, float]] = []
     for span in spans.split(","):
-        start, _, end = span.partition("-")
+        start, _, end = span.strip().partition("-")
+        if not start:
+            continue
         try:
             lo, hi = int(start), int(end or start)
         except ValueError:
             continue
-        for cell in range(width):
-            position = (cell * length) // width + 1
-            if lo <= position <= hi:
-                covered[cell] = True
-    return "".join("=" if flag else "." for flag in covered)
+        if lo > hi:
+            lo, hi = hi, lo
+        left, right = max(0.0, float(lo - 1)), min(float(length), float(hi))
+        if right > left:
+            intervals.append((left, right))
+    if not intervals:
+        return "." * width
+
+    intervals.sort()
+    merged = [intervals[0]]
+    for left, right in intervals[1:]:
+        prev_left, prev_right = merged[-1]
+        if left <= prev_right:
+            merged[-1] = (prev_left, max(prev_right, right))
+        else:
+            merged.append((left, right))
+
+    bin_width = length / width
+    # A bin counts as covered once it is half full, or - for an alignment
+    # shorter than a bin - once it holds everything that was aligned at all.
+    threshold = min(0.5 * bin_width, sum(r - l for l, r in merged))
+    chars = []
+    for cell in range(width):
+        bin_lo, bin_hi = cell * bin_width, (cell + 1) * bin_width
+        overlap = sum(max(0.0, min(r, bin_hi) - max(l, bin_lo)) for l, r in merged)
+        chars.append("=" if overlap > 0 and overlap >= threshold else ".")
+    return "".join(chars)
 
 
 def gene_table(results: Sequence[SampleResult]) -> pd.DataFrame:

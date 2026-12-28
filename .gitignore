@@ -5,3 +5,16 @@ __pycache__/
 build/
 dist/
 .venv/
+
+# Windows build output; databases and scratch space are never committed
+/release/
+*.spec.bak
+/db/
+/work/
+*.xlsx
+*.fasta
+*.fa
+*.fna
+*.fas
+*.gz
+*.log
