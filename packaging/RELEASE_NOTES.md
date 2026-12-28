@@ -20,6 +20,11 @@ One release for every platform: the Windows application and the `hydra` command 
 - Protein databases installed by an older version kept lengths that were slightly too long, so a complete gene could read as partial. HYDRA-Win's repair looked in the wrong folder; the `hydra` command now tells you to run `hydra db update protein`.
 - Heatmaps in the HTML report were not clustered.
 
+**Known issues in the Windows workbooks, to be fixed in 1.5.1**
+
+- If you set your own coverage or identity for plasmids, the search uses it but the count does not, so the Summary can say no replicons were found. Check the `All_hits` sheet, or leave the plasmid cut-offs on Automatic.
+- With different organisms in one run, `Cumulative_results.xlsx` can show one organism's typing under another organism's column. Use each genome's own workbook for its typing.
+
 **On first launch** HYDRA-Win downloads the four databases it may not ship: CARD, the Ridom *spa* database, hicap's capsule database and ShigEiFinder. Everything else works with no network. If a PC cannot reach them, copy them from another PC (**Databases… → Import from folder…**).
 
 **Databases and licences:** [what the zip carries, from where and under which terms](https://github.com/iowa69/hydra/blob/v1.5.0/docs/databases.md), and `db/DATABASES.txt` inside the zip.
