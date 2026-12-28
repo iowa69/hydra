@@ -23,6 +23,7 @@ One release for every platform: the Windows application and the `hydra` command 
 - A different assembly with the same file name replaced an earlier report without a word. It now gets its own name (`contigs_2`). Reports made before 1.5.0 do not say which file they came from, so the first re-run into an old results folder also writes `_2`.
 - A genome's workbook left open in Excel made its finished analysis count as failed. It now goes into `Cumulative_results.xlsx`, and the window says which workbook was not saved.
 - An interrupted first start left incomplete databases that were never repaired, and genomes could then get a false "novel ST". The copy now finishes at the next start. After an upgrade, the new version's databases replace older ones; CARD and the other databases downloaded on your PC are kept.
+- The Databases window called a database complete when part of it was missing, such as *spa*. It now names the missing part, and **Retry** is available for it. Genomes can be added while databases download, and importing waits until a download or an analysis has finished.
 - After one failed download, **Retry** did not contact the server again until the app was restarted. Downloads also survive a short outage, a file cut short is no longer taken as complete, and the reason for a failure is shown in full.
 - **Remove selected** no longer selects other genomes, quitting stops the search and cleans up, and one unreadable file no longer hides the rest of a folder.
 
