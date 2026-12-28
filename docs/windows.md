@@ -187,7 +187,7 @@ give the reason. The other genomes are not affected.
 
 ### Upgrading to a new version
 
-Unzip the new version into its own folder. The databases an earlier version downloaded
+Close the old version, then unzip the new one into its own folder. The databases an earlier version downloaded
 are reused. If they are not found, the first-launch download runs again, or you can
 import them from the old folder with **Import from folder…**.
 

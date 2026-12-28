@@ -397,3 +397,30 @@ def test_half_an_organism_file_is_not_taken_for_the_file(tmp_path, net, server):
     with pytest.raises(HydraError, match="cut after 20000 of 50000 bytes"):
         netfetch._organism_get(f"{cut.address}/f", tmp_path / "f")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_file_cut_short_on_the_direct_route_is_asked_for_again(tmp_path, net, server):
+    whole = b">card\n" + b"ACGT" * 5_000
+    replies = [body(whole[:9_000], length=len(whole)), body(whole)]
+    cutting = server(lambda handler: replies.pop(0)(handler))
+    with pytest.raises(HydraError, match=f"cut after 9000 of {len(whole)} bytes"):
+        upstream_fetch._get_once(f"{cutting.address}/card", tmp_path / "card")
+    assert upstream_fetch._get_once(f"{cutting.address}/card", tmp_path / "card").read_bytes() \
+        == whole
+
+
+def test_a_download_cut_off_by_closing_the_window_is_not_a_database(tmp_path, net):
+    spa = databases.organisms.get("saureus")
+    root = tmp_path / "organisms"
+    dest = spa.root(root) / "spa" / "sparepeats.fasta"
+    seen = []
+
+    def closed(url, part, _first=None):
+        part.write_bytes(b">r01")                      # as left when the process ends here
+        seen.extend(spa.files_for("spa", root))
+        raise KeyboardInterrupt
+
+    net.setattr(netfetch, "fetch_once", closed)
+    with pytest.raises(KeyboardInterrupt):
+        netfetch._organism_get("http://spa.example/r.fasta", dest)
+    assert seen == []

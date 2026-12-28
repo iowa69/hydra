@@ -36,6 +36,8 @@ One release for every platform: the Windows application and the `hydra` command 
 - On a drive without Windows short names (many USB sticks and some data drives), a space in a genome's file name or folder makes *S. aureus*, *H. influenzae* and *N. meningitidis* typing fail. Use names without spaces there.
 - If you set cut-offs for a single database or lower the counted-gene identity, the workbook's `Thresholds` row does not show it. The row `Cut-offs of single databases` is right, and results are not affected.
 
+**Upgrading:** close the old version before you start this one.
+
 **On first launch** HYDRA-Win downloads the four databases it may not ship: CARD, the Ridom *spa* database, hicap's capsule database and ShigEiFinder. Everything else works with no network. If a PC cannot reach them, copy them from another PC (**Databases… → Import from folder…**).
 
 **Databases and licences:** [what the zip carries, from where and under which terms](https://github.com/iowa69/hydra/blob/v1.5.0/docs/databases.md), and `db/DATABASES.txt` inside the zip.

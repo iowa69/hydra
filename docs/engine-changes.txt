@@ -24,6 +24,8 @@ number; "upstream" below means Hydra 1.4.0, commit 75ecbe8.
 2. db/fetch.py - _get_via_tool() (the curl/wget fallback used for VFDB) runs
                 with stdin detached and, on Windows, CREATE_NO_WINDOW, so no
                 console window flashes during a database download.
+                _get_once() refuses a file that is shorter than the server
+                announced, so that get() asks for it again.
 
 3. typing/organisms/registry.py - names_a_species() and one condition in
                 select(): the MLST scheme chooses an organism module only when

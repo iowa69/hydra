@@ -22,13 +22,14 @@ Environment overrides, used by tests and CI:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -175,6 +176,39 @@ def _try_lock(handle) -> bool:
     return True
 
 
+@contextmanager
+def using_databases(db_root: Path):
+    """Held while a run reads the databases. Another version of the app that brings
+    newer ones does not replace them meanwhile: a run would look up what it finds in
+    the new files in the lists it read from the old ones."""
+    marker = db_root / f".in-use-{os.getpid()}-{threading.get_ident()}"
+    handle = None
+    with suppress(OSError):  # a folder this account cannot write to: run without it
+        with _locked(db_root / ".seeding.lock"):  # let a replacement under way finish
+            _in_use(db_root)  # clears what killed runs left
+            handle = open(marker, "a+b")  # noqa: SIM115 - closed below
+            _try_lock(handle)
+    try:
+        yield
+    finally:
+        if handle is not None:
+            handle.close()
+            with suppress(OSError):
+                marker.unlink()
+
+
+def _in_use(db_root: Path) -> bool:
+    for marker in db_root.glob(".in-use-*"):
+        try:
+            with open(marker, "a+b") as handle:
+                if not _try_lock(handle):
+                    return True
+            marker.unlink()  # its run was killed
+        except OSError:
+            continue
+    return False
+
+
 def _patiently(action, *args) -> None:
     """Run *action*, again for a few seconds while Windows refuses it: a virus
     scanner or the search indexer holds files open that were just written."""
@@ -228,6 +262,34 @@ def _record(store, entries: dict, **fields) -> None:
     _patiently(store._save_manifest)
 
 
+def _cut_short(manifest: Path) -> bool:
+    """Whether a manifest was read and is not JSON. One that cannot be read at the
+    moment, because another program has it open, is not a damaged one."""
+    try:
+        json.loads(manifest.read_bytes())
+    except ValueError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_seeded(home, in_zip: dict, built: str, organism_folders: list[Path]) -> bool:
+    """Whether nothing of the zip is newer than, or missing from, what is here."""
+    from hydra_amr.utils import HydraError  # noqa: PLC0415
+
+    try:
+        entries = home.installed()
+        seeded = home.manifest().get("seeded", "")
+        return (bool(seeded) and seeded >= built
+                and all((home.root / folder).is_dir() for folder in organism_folders)
+                and all(home.is_installed(name)
+                        and entries[name].get("installed", "") >= entry.get("installed", "")
+                        for name, entry in in_zip.items()))
+    except HydraError:
+        return False
+
+
 def _seed(bundled: Path, db_root: Path) -> None:
     """Bring a home outside the application folder up to date with the zip.
 
@@ -239,6 +301,7 @@ def _seed(bundled: Path, db_root: Path) -> None:
     does a database downloaded after the zip was built.
     """
     from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
+    from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
     from hydra_amr.utils import HydraError  # noqa: PLC0415
 
     from . import databases  # noqa: PLC0415
@@ -252,22 +315,54 @@ def _seed(bundled: Path, db_root: Path) -> None:
                  if name in databases.BUNDLED), default="")
     # Organism typing data is judged by its files, below.
     in_zip = {name: entry for name, entry in in_zip.items() if not name.startswith("typing-")}
+    folders = [organisms.get(route.key).root(Path(organisms.DB_SUBDIR))
+               for route in databases.ORGANISM_ROUTES]
+    folders = [folder for folder in folders if (bundled / folder).is_dir()]
     db_root.mkdir(parents=True, exist_ok=True)
-    work = db_root / ".seeding"
-    with _locked(db_root / ".seeding.lock"):
+    lock = db_root / ".seeding.lock"
+    # Before the lock is taken: this account may not be able to write here.
+    if _is_seeded(DatabaseStore(db_root), in_zip, built, folders):
+        return
+    try:
+        open(lock, "a+b").close()
+    except OSError as exc:
         home = DatabaseStore(db_root)
-        try:
-            home.manifest()
-        except HydraError:
-            # Cut short by an interrupted copy: what the zip holds is copied again.
-            _patiently(os.replace, home.manifest_path, db_root / "manifest.json.damaged")
-            home = DatabaseStore(db_root)
+        if all(home.is_installed(name) for name in in_zip):
+            LOG.warning("the databases in %s are not those of this version, and this account "
+                        "cannot replace them (%s); using them as they are", db_root,
+                        exc.strerror or exc)
+            return
+        raise HydraError(f"cannot write to {db_root} ({exc.strerror or exc}), where the "
+                         "databases have to be copied. Extract the HYDRA-Win zip into a folder "
+                         "of your own, such as Documents") from exc
+    with _locked(lock):
+        home = DatabaseStore(db_root)
+        for wait in (0.5, 1.0, 2.0, None):
+            try:
+                home.manifest()
+                break
+            except HydraError as exc:
+                if _cut_short(home.manifest_path):
+                    # By an interrupted copy: what the zip holds is copied again.
+                    _patiently(os.replace, home.manifest_path, db_root / "manifest.json.damaged")
+                    home = DatabaseStore(db_root)
+                    break
+                if wait is None:
+                    raise HydraError(f"cannot read {home.manifest_path}. Close the program that "
+                                     "has it open and start HYDRA-Win again") from exc
+                time.sleep(wait)
+        if _is_seeded(home, in_zip, built, folders):
+            return
+        if _in_use(db_root):
+            raise HydraError("another HYDRA-Win is analysing genomes with the databases of an "
+                             "earlier version. Start this one again when it has finished")
         # "seeded": the date of the newest zip copied here completely.
         seeded = home.manifest().get("seeded", "")
-        if seeded and seeded >= built and all(home.is_installed(name) for name in in_zip):
-            return
-        LOG.info("copying the databases of this version to %s", db_root)
+        work = db_root / ".seeding"
         shutil.rmtree(work, ignore_errors=True)
+        if work.exists():  # a leftover that cannot be deleted must not be in the way
+            work = db_root / f".seeding-{os.getpid()}-{time.time_ns()}"
+        LOG.info("copying the databases of this version to %s", db_root)
         try:
             for name, entry in in_zip.items():
                 _seed_database(bundled, home, name, entry, work)

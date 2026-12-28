@@ -135,8 +135,9 @@ def install() -> None:
 def _organism_get(url: str, dest: Path, attempts: int = 4) -> Path:
     """The organism modules' download helper, with their retry rules, over every route."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # The modules take a file that exists for a complete one.
-    part = dest.with_name(dest.name + ".part")
+    # The modules take a file that exists for a complete one, and any file in the
+    # folder of a database for that database: a part left behind must be outside it.
+    part = dest.parent.with_name(f".{dest.name}.part")
     try:
         for attempt in range(attempts):
             try:

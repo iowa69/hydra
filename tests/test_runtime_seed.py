@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -320,3 +321,138 @@ def test_the_notice_names_the_users_own_databases_after_an_upgrade(app):
     make_zip(bundled, "new", NEW)
     start_again()
     assert "CARD 4.0.1" in read(home / "DATABASES.txt")
+
+
+# ------------------------------------------- homes and moments that are not ideal
+@pytest.fixture
+def read_only():
+    """Take away the right to write to a path, for the length of a test."""
+    changed = []
+
+    def take(path: Path, mode: int) -> None:
+        changed.append((path, path.stat().st_mode))
+        path.chmod(mode)
+        if os.access(path, os.W_OK if mode else os.R_OK):
+            pytest.skip("this account may write everywhere")
+
+    yield take
+    for path, mode in changed:
+        if path.exists():
+            path.chmod(mode)
+
+
+def test_a_complete_home_that_is_read_only_is_used(app, read_only):
+    bundled, home = app
+    make_zip(bundled, "new", NEW)
+    runtime.prepare()
+    read_only(home / ".seeding.lock", 0o444)     # another account's, under ProgramData
+    assert start_again().db_root == home
+    (home / ".seeding.lock").unlink()
+    read_only(home, 0o555)
+    assert start_again().db_root == home
+
+
+def test_older_databases_that_cannot_be_replaced_are_used_with_a_warning(app, read_only, caplog):
+    bundled, home = app
+    make_zip(home, "old", OLD)
+    make_zip(bundled, "new", NEW)
+    read_only(home, 0o555)
+    with caplog.at_level("WARNING", logger="hydra"):
+        logging.getLogger("hydra").propagate = True
+        runtime.prepare()
+    assert "cannot replace them" in caplog.text
+
+
+def test_an_empty_home_that_is_read_only_says_what_to_do(app, read_only):
+    bundled, home = app
+    make_zip(bundled, "new", NEW)
+    home.mkdir(parents=True)
+    read_only(home, 0o555)
+    with pytest.raises(HydraError, match="folder of your own"):
+        runtime.prepare()
+
+
+def test_a_manifest_that_is_open_elsewhere_is_not_a_damaged_one(app, read_only, monkeypatch):
+    bundled, home = app
+    make_zip(bundled, "new", NEW)
+    runtime.prepare()
+    write(home / "nucl" / "card" / "sequences.fna", ">card\n")
+    record(home, "card", LATER, kind="nucl", path="nucl/card")
+    read_only(home / "manifest.json", 0)
+    waits = []
+    monkeypatch.setattr(runtime.time, "sleep", waits.append)
+    with pytest.raises(HydraError, match="cannot read"):
+        start_again()
+    assert waits and not (home / "manifest.json.damaged").exists()
+    monkeypatch.setattr(runtime.time, "sleep", lambda _: (home / "manifest.json").chmod(0o644))
+    start_again()                                # released while it waited
+    assert DatabaseStore(home).is_installed("card")
+
+
+def test_a_leftover_that_cannot_be_deleted_is_not_in_the_way(app, read_only):
+    bundled, home = app
+    make_zip(home, "old", OLD)
+    make_zip(bundled, "new", NEW)
+    left = home / ".seeding" / "ncbi" / "0-old"
+    write(left / "sequences.fna", "x")
+    read_only(left, 0o555)
+    runtime.prepare()
+    assert read(home / "nucl" / "ncbi" / "sequences.fna") == ">ncbi new\n"
+
+
+def test_what_an_older_version_put_back_is_replaced_again(app):
+    bundled, home = app
+    make_zip(bundled, "new", NEW)
+    runtime.prepare()
+    shutil.rmtree(home / "nucl" / "ncbi")
+    shutil.rmtree(home / "organisms" / "saureus")
+    shutil.rmtree(bundled)
+    make_zip(bundled, "old", OLD)
+    start_again()
+    assert read(home / "nucl" / "ncbi" / "sequences.fna") == ">ncbi old\n"
+    assert (home / "organisms" / "saureus" / "markers" / "markers.fna").exists()
+    shutil.rmtree(bundled)
+    make_zip(bundled, "new", NEW)
+    start_again()
+    assert read(home / "nucl" / "ncbi" / "sequences.fna") == ">ncbi new\n"
+
+
+RUNNING = """
+import sys
+from pathlib import Path
+from hydra_win import runtime
+with runtime.using_databases(Path(sys.argv[1])):
+    print("reading", flush=True)
+    sys.stdin.read()
+"""
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_databases_are_not_replaced_while_another_copy_analyses(app, killed):
+    bundled, home = app
+    make_zip(home, "old", OLD)
+    make_zip(bundled, "new", NEW)
+    run = subprocess.Popen([sys.executable, "-c", RUNNING, str(home)], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, text=True,
+                           env=dict(os.environ, PYTHONPATH=str(REPO / "src")))
+    try:
+        assert run.stdout.readline() == "reading\n"
+        with pytest.raises(HydraError, match="another HYDRA-Win is analysing"):
+            runtime.prepare()
+        assert read(home / "nucl" / "ncbi" / "sequences.fna") == ">ncbi old\n"
+        if killed:
+            run.kill()
+    finally:
+        run.communicate(timeout=60)
+    start_again()
+    assert read(home / "nucl" / "ncbi" / "sequences.fna") == ">ncbi new\n"
+    assert not list(home.glob(".in-use-*"))
+
+
+def test_the_marker_of_a_run_goes_with_it(tmp_path):
+    with pytest.raises(ValueError, match="a failing run"), runtime.using_databases(tmp_path):
+        assert runtime._in_use(tmp_path)
+        raise ValueError("a failing run")
+    assert not runtime._in_use(tmp_path) and not list(tmp_path.glob(".in-use-*"))
+    with runtime.using_databases(tmp_path / "not there"):
+        pass

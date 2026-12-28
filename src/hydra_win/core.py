@@ -955,8 +955,9 @@ def analyse(inputs: Sequence[Genome | Path | str], outdir: Path | str, *, cumula
     file_handler.setLevel(logging.INFO)
     LOG.addHandler(file_handler)
     try:
-        return _analyse(rt, inputs, outdir, cumulative, settings, offline, progress, keep_temp,
-                        log_path, on_genome)
+        with runtime.using_databases(rt.db_root):
+            return _analyse(rt, inputs, outdir, cumulative, settings, offline, progress,
+                            keep_temp, log_path, on_genome)
     except Exception as exc:
         # The caller logs this too, but only after this file is closed. Written
         # to the file alone, so the console and the window show it once.

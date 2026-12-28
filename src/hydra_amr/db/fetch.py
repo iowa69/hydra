@@ -96,6 +96,8 @@ def _get_once(url: str, dest: Path, progress: Callable[[str], None] | None = Non
         raise HydraError(f"could not download {url}: {exc}") from exc
     except (urllib.error.URLError, OSError) as exc:
         raise HydraError(f"could not download {url}: {exc}") from exc
+    if total and done != total:  # urllib does not notice when read in blocks
+        raise HydraError(f"the connection was cut after {done} of {total} bytes ({url})")
     if dest.stat().st_size == 0:
         raise HydraError(f"{url} returned an empty file")
     return dest
