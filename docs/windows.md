@@ -44,7 +44,9 @@ works, and every result says what could not be done. See
 
 **1. Add your genomes.** Drag FASTA files or folders onto the window, or click
 **Add files…** or **Add folder…**. Each genome gets a row. *Sample* is the name its
-results will be saved under.
+results will be saved under: the name of the file. Files with the same name, such as the
+`contigs.fasta` SPAdes writes for every sample, also get the name of their folder:
+`S1\contigs.fasta` and `S2\contigs.fasta` become `S1_contigs` and `S2_contigs`.
 
 <p align="center"><img src="screenshots/window-1-empty.png" alt="The empty HYDRA-Win window" width="860"></p>
 
@@ -73,10 +75,12 @@ row says *Failed*, the log says why, and the other genomes carry on.
 **Open results folder**. Each genome has its own folder:
 `<results folder>\<sample>\<sample>.xlsx`.
 
-A report is only replaced by a new run of the same file. If the results folder already holds
-another file's report under that name, the new one is written as `<sample>_2`. To tell them
-apart, each folder has a `source.txt` with the full path of the assembly; leave it out if you
-share the folder and the path is private.
+A file that already has a report in the results folder keeps that name, and only a new run of
+the same file replaces the report. If another file has the name, the folder is added
+(`S3_contigs`), or a number if that is not enough (`contigs_2`); the log says so with the full
+path. The same file means the same path: a new assembly saved over the old one replaces its
+report. Each folder has a `hydra-win-source.txt` with the full path of the assembly; leave it
+out if you share the folder and the path is private.
 
 ## Read your results correctly
 
@@ -178,7 +182,9 @@ download worked:
 2. On this PC, click **Databases…** → **Import from folder…** and choose that folder.
 
 Until then, analyses still run with everything else, MLST included, and every Summary
-lists what was not done.
+lists what was not done. A download that failed is tried again when
+HYDRA-Win starts, when you click **Retry download**, and by a run after four hours. The log
+gives the reason each time.
 
 ### A genome failed
 
