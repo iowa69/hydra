@@ -23,6 +23,7 @@ from hydra_amr.db.manager import DatabaseStore
 from hydra_amr.db.registry import DATABASES
 from hydra_amr.pipeline import Pipeline, RunOptions
 from hydra_amr.records import SampleResult
+from hydra_amr.seqio import read_fasta, validate_fasta
 from hydra_amr.typing.lineage import esbl_alleles
 from hydra_amr.utils import HydraError, cpu_count
 
@@ -969,6 +970,74 @@ def analyse(inputs: Sequence[Genome | Path | str], outdir: Path | str, *, cumula
         file_handler.close()
 
 
+def _unreadable_sketches(store: DatabaseStore) -> dict[str, str]:
+    """An entry for RunInfo.missing_analyses when a species sketch cannot be read, else {}."""
+    entry = store.installed().get("species")
+    if not entry or not store.is_installed("species"):
+        return {}
+    folder = store.root / entry["path"]
+    sketches = {*folder.glob("*.msh"), *(folder / name for name in entry.get("sketches", []))}
+    damaged = mashlite.unreadable(sorted(sketches))
+    if not damaged:
+        return {}
+    for path, reason in damaged.items():
+        LOG.warning("the species sketch %s cannot be read (%s): species are named without it. To "
+                    "repair it, delete the folder %s and start %s again", path.name, reason,
+                    folder, APP_NAME)
+    names = ", ".join(path.name for path in damaged)
+    if len(damaged) == len(sketches):
+        return {"species": f"species named from the MLST scheme only ({names} cannot be read; "
+                           "the log says how to repair it)"}
+    return {"species": f"species named without {names}, which cannot be read: a species that "
+                       "only this file holds is named from its MLST scheme, which can be wrong "
+                       "(the log says how to repair it)"}
+
+
+def _run_genome(pipeline: Pipeline, genome: Genome, shortest: int | None,
+                workdir: Path) -> SampleResult:
+    """The engine's result for one genome.
+
+    The engine applies its limit on contig length to the BLAST searches alone. So
+    with a limit set, every step gets a copy without the shorter contigs.
+    """
+    if not shortest:
+        [result] = pipeline.run({genome.name: genome.path}, {}, workdir)
+        return result
+    validate_fasta(genome.path)
+    workdir.mkdir(parents=True, exist_ok=True)
+    copy = workdir / "long_contigs.fasta"
+    kept, left_out = 0, []
+    # Encoded as the engine reads it, so that the contigs keep their names.
+    with open(copy, "w", errors="replace") as handle:
+        for header, sequence in read_fasta(genome.path):
+            sequence = "".join(sequence.split())
+            if len(sequence) >= shortest:
+                kept += 1
+                handle.write(f">{header}\n{sequence}\n")
+            elif sequence:
+                left_out.append(len(sequence))
+    if not kept:
+        raise HydraError(f"every contig is shorter than the {shortest} bp set as Shortest contig "
+                         f"searched (the longest has {max(left_out)} bp). Lower that setting "
+                         "(--min-contig on the command line)")
+    [result] = pipeline.run({genome.name: copy}, {}, workdir)
+    result.inputs = [str(genome.path)]
+    if left_out:
+        note = (f"contigs shorter than {shortest} bp left out of every analysis and of the "
+                f"assembly figures: {len(left_out)} of {kept + len(left_out)} "
+                f"({sum(left_out)} bp in all)")
+        LOG.info("%s: %s", genome.name, note)
+        result.warnings.append(note)
+    return result
+
+
+def _typing_text(result: SampleResult) -> str:
+    """What organism typing concluded, or why it concluded nothing."""
+    return (excel.typing_headline(result)
+            or "; ".join(w for w in result.warnings if "typing failed" in w)
+            or excel.organism_typing_absence(result))
+
+
 def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, offline, progress,
              keep_temp, log_path, on_genome) -> AnalysisResult:
     def report(fraction, message):
@@ -1025,6 +1094,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                          reads_variants=False, heteroresistance=False, assemble_reads=False,
                          min_contig_length=settings.min_contig or 0)
     info = _run_info(store, used, missing, config, settings)
+    info.missing_analyses.update(_unreadable_sketches(store))
     pipeline = Pipeline(config, store, options)
 
     run_id = (f"{'kept' if keep_temp else 'run'}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-"
@@ -1059,7 +1129,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                 if not genome.path.exists():
                     raise HydraError(f"cannot find {genome.path}")
                 _check_length(path)
-                [result] = pipeline.run({genome.name: genome.path}, {}, workdir / f"g{index}")
+                result = _run_genome(pipeline, genome, settings.min_contig, workdir / f"g{index}")
                 result.hydra_win_bar = settings.bar()
                 excel.score_counted_genes(result, esbl_alleles(store.root))
                 step(start + 0.95 * span, f"writing {genome.name}.xlsx")
@@ -1092,9 +1162,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                      result.mlst.scheme, result.mlst.sequence_type, len(primary))
             LOG.info("%s: point mutations / disruptions: %s", result.sample,
                      "; ".join(excel.mutation_lines(result)) or "none")
-            LOG.info("%s: organism typing: %s", result.sample,
-                     excel.typing_headline(result) or "no organism module applies "
-                     "to this species")
+            LOG.info("%s: organism typing: %s", result.sample, _typing_text(result))
             notify(GenomeEvent(genome, "done", fraction=1.0, result=result,
                                workbook=workbooks.get(genome.name),
                                workbook_error=workbook_error))
