@@ -80,9 +80,9 @@ def test_a_file_that_disappears_keeps_its_name_and_fails(run, tmp_path, planned)
     a.unlink()
     result, events = run(inputs)
     assert [(e.genome.name, e.genome.path, e.status) for e in events] == [
-        ("contigs", a, "failed"), ("contigs_2", b, "done")]
-    assert str(a) in events[0].error and result.failed == {"contigs": events[0].error}
-    assert list(result.workbooks) == ["contigs_2"] and len(result.genomes) == 2
+        ("patientA_contigs", a, "failed"), ("patientB_contigs", b, "done")]
+    assert str(a) in events[0].error and result.failed == {"patientA_contigs": events[0].error}
+    assert list(result.workbooks) == ["patientB_contigs"] and len(result.genomes) == 2
 
 
 def test_only_missing_files_is_a_run_where_all_failed(run, tmp_path):
@@ -95,7 +95,7 @@ def test_only_missing_files_is_a_run_where_all_failed(run, tmp_path):
 def test_the_names_of_genomes_are_used_as_given(run, tmp_path):
     given = core.Genome("isolate 7", assembly(tmp_path / "x.fasta"), "x")
     result, _ = run([given, assembly(tmp_path / "in" / "isolate 7.fasta")])
-    assert [g.name for g in result.genomes] == ["isolate 7", "isolate 7_2"]
+    assert [g.name for g in result.genomes] == ["isolate 7", "in_isolate 7"]
 
 
 # ------------------------------------------------- another file's report stays
@@ -109,33 +109,35 @@ def test_another_file_with_the_same_name_does_not_replace_a_report(run, tmp_path
     result, (event,) = run(core.plan_genomes([b]))
     assert (out / "contigs" / "contigs.xlsx").read_bytes() == before
     # The event, the folder, the workbook and the result carry one name.
-    book = out / "contigs_2" / "contigs_2.xlsx"
-    assert (event.genome.name, event.genome.path, event.workbook) == ("contigs_2", b, book)
-    assert result.workbooks == {"contigs_2": book} and title(book) == "HYDRA-Win report: contigs_2"
-    assert (book.parent / "source.txt").read_text() == f"{b}\n"
-    assert any(str(a) in m and "written as contigs_2" in m for m in caplog.messages)
+    name = "patientB_contigs"
+    book = out / name / f"{name}.xlsx"
+    assert (event.genome.name, event.genome.path, event.workbook) == (name, b, book)
+    assert result.workbooks == {name: book} and title(book) == f"HYDRA-Win report: {name}"
+    assert (book.parent / "hydra-win-source.txt").read_text() == f"{b}\n"
+    assert any(str(a) in m and f"written as {name}" in m for m in caplog.messages)
 
 
 def test_the_same_file_replaces_its_own_report(run, tmp_path):
     a = assembly(tmp_path / "patientA" / "contigs.fasta")
     b = assembly(tmp_path / "patientB" / "contigs.fasta")
     for _ in range(2):
-        for path, name in ((a, "contigs"), (b, "contigs_2")):
+        for path, name in ((a, "contigs"), (b, "patientB_contigs")):
             result, _events = run([path])
             assert list(result.workbooks) == [name]
     # In one list, in the other order: each still replaces its own.
     result, events = run(core.plan_genomes([b, a]))
-    assert [(e.genome.name, e.genome.path) for e in events] == [("contigs_2", b), ("contigs", a)]
+    assert [(e.genome.name, e.genome.path) for e in events] == [
+        ("patientB_contigs", b), ("contigs", a)]
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
-        "contigs", "contigs_2", "hydra-win.log"]
+        "contigs", "hydra-win.log", "patientB_contigs"]
 
 
 def test_a_report_that_does_not_say_its_source_is_not_replaced(run, tmp_path):
     old = tmp_path / "out" / "S1" / "S1.xlsx"
     old.parent.mkdir(parents=True)
     old.write_bytes(b"made by an earlier version")
-    result, _ = run([assembly(tmp_path / "S1.fasta")])
-    assert list(result.workbooks) == ["S1_2"]
+    result, _ = run([assembly(tmp_path / "in" / "S1.fasta")])
+    assert list(result.workbooks) == ["in_S1"]
     assert old.read_bytes() == b"made by an earlier version"
 
 
@@ -229,12 +231,13 @@ def test_a_path_that_is_too_long_fails_before_the_analysis(run, tmp_path, monkey
 # ------------------------------------------------------------ scratch folders
 def test_scratch_folders_of_runs_that_never_ended_are_removed(run, tmp_path):
     work = tmp_path / "work"
-    for name in ("run-20260101-old", "run-20260102-recent", "kept-20260101-old"):
+    # run-*: from a version that also gave this name to the folders of --keep-temp.
+    ages = {"scratch-old": 8, "scratch-of-a-pc-that-slept": 3, "kept-old": 8, "run-old": 8}
+    for name, days in ages.items():
         (work / name / "g0").mkdir(parents=True)
-    old = time.time() - 2 * 86400
-    for name in ("run-20260101-old", "kept-20260101-old"):
-        os.utime(work / name, (old, old))
+        os.utime(work / name, (time.time() - days * 86400,) * 2)
     run([assembly(tmp_path / "S1.fasta")])
-    assert sorted(p.name for p in work.iterdir()) == ["kept-20260101-old", "run-20260102-recent"]
+    assert sorted(p.name for p in work.iterdir()) == [
+        "kept-old", "run-old", "scratch-of-a-pc-that-slept"]
     run([tmp_path / "S1.fasta"], keep_temp=True)
     assert len(list(work.glob("kept-*/g0"))) == 2

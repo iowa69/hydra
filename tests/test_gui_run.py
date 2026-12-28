@@ -107,6 +107,25 @@ def test_adding_genomes_keeps_the_selection(app, tmp_path):
     assert app.tree.selection() == ("g1",)
 
 
+def test_files_are_looked_up_once(app, tmp_path, monkeypatch):
+    """On a network drive every look-up takes a moment."""
+    app.add_paths([assembly(tmp_path / f"S{n}" / "contigs.fasta") for n in range(5)])
+    asked, scan, said = [], core.scan_inputs, []
+    for name in ("stat", "resolve"):
+        def look_up(self, *args, real=getattr(Path, name), **kwargs):
+            asked.append(self.parent.name)
+            return real(self, *args, **kwargs)
+        monkeypatch.setattr(Path, name, look_up)
+    monkeypatch.setattr(core, "scan_inputs", lambda paths: (
+        said.append(app.status.cget("text")), scan(paths))[1])
+    app.add_paths([assembly(tmp_path / "new" / "contigs.fasta")])
+    app.tree.selection_set(("g0",))
+    app.remove_selected()
+    assert set(asked) == {"new"}
+    assert said == ["Looking for assemblies…"] and app.status.cget("text") == "Ready"
+    assert "0 B" not in [r["size"] for r in app.table_snapshot()]
+
+
 # ---------------------------------------------------------------------- a run
 def test_a_missing_file_does_not_move_results_to_another_row(app, tmp_path, monkeypatch):
     files = [assembly(tmp_path / "run1" / "S.fasta"), assembly(tmp_path / "run2" / "S.fasta"),
@@ -120,12 +139,12 @@ def test_a_missing_file_does_not_move_results_to_another_row(app, tmp_path, monk
         on_genome(event(inputs[0], "failed", error="file not found"))
         for genome in inputs[1:]:
             on_genome(event(genome, "done", result=f"species of {genome.name}"))
-        return result(inputs, outdir, failed={"S": "file not found"})
+        return result(inputs, outdir, failed={"run1_S": "file not found"})
 
     run(app, monkeypatch, tmp_path / "out", analyse)
-    assert [(g.name, g.path) for g in seen] == list(zip(("S", "S_2", "T"), files))
+    assert [(g.name, g.path) for g in seen] == list(zip(("run1_S", "run2_S", "T"), files))
     rows = [(r["sample"], r["status"], r["species"]) for r in app.table_snapshot()]
-    assert rows == [("S", "Failed", ""), ("S_2", "Done", "species of S_2"),
+    assert rows == [("run1_S", "Failed", ""), ("run2_S", "Done", "species of run2_S"),
                     ("T", "Done", "species of T")]
     assert app.status.cget("text").startswith("Finished: 2 of 3 genomes analysed. 1 failed")
 
@@ -172,7 +191,7 @@ def test_a_result_is_dropped_when_the_planned_name_changes(app, tmp_path, monkey
 
     run(app, monkeypatch, tmp_path / "out", analyse)
     app.tree.selection_set(("g0",))
-    app.remove_selected()                               # S_2 is now plain S
+    app.remove_selected()                               # run2_S is now plain S
     assert [(r["sample"], r["status"]) for r in app.table_snapshot()] == [("S", "Ready")]
 
 

@@ -303,6 +303,9 @@ class App:
         self.root = root
         self.events: queue.Queue = queue.Queue()
         self.files: list[Path] = []
+        #: file -> (its real path, its size), looked up once, when it is added: on a
+        #: network drive every look-up takes a moment.
+        self.looked_up: dict[Path, tuple[str, int]] = {}
         self.busy = False
         self.quiet = False  # smoke test: no modal dialogs
         self.last_output: Path | None = None
@@ -652,13 +655,22 @@ class App:
         if self.busy and not self.db_work:
             self.show_notice(ANALYSIS_RUNNING)
             return
+        status = self.status.cget("text")
+        self.status.configure(text="Looking for assemblies…")
+        self.root.update_idletasks()  # a large folder on a network drive takes seconds
         intake = core.scan_inputs([Path(p) for p in paths])
-        known = {os.path.normcase(str(p.resolve())) for p in self.files}
+        self.status.configure(text=status)
+        known = {self.looked_up[p][0] for p in self.files}
         added = 0
         for path in intake.assemblies:
             key = os.path.normcase(str(path.resolve()))
             if key not in known:
                 known.add(key)
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                self.looked_up[path] = key, size
                 self.files.append(path)
                 added += 1
         message = intake.rejection_message()
@@ -729,6 +741,7 @@ class App:
 
     def _refresh(self) -> None:
         genomes = self.genomes()
+        shown_files = core.shown_files(self.files)
         selection = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
         self.iid_by_key.clear()
@@ -738,10 +751,7 @@ class App:
             iid = f"g{index}"
             key = self._key(genome.path)
             self.iid_by_key[key] = iid
-            try:
-                size = genome.path.stat().st_size
-            except OSError:
-                size = 0
+            size = self.looked_up[genome.path][1]
             total += size
             state = self.row_state.get(key, {})
             if state.get("planned") != genome.name:
@@ -755,7 +765,7 @@ class App:
                 renamed.append(genome)
             head = state.get("headline") or {}
             self.tree.insert("", "end", iid=iid, tags=tags, values=(
-                genome.name, genome.path.name, shown, state.get("status", "Ready"),
+                genome.name, shown_files[index], shown, state.get("status", "Ready"),
                 head.get("species", ""), head.get("mlst", ""), head.get("typing", ""),
                 head.get("amr", ""), head.get("mutations", "")))
         keep = [iid for iid in selection if self.tree.exists(iid)]

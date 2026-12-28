@@ -22,20 +22,20 @@ def touch(path: Path, text: str = ">c\nACGT\n") -> Path:
 
 
 # ------------------------------------------------------------------ naming
-def test_duplicate_names_are_made_unique_and_marked(tmp_path):
+def test_duplicate_names_get_their_folder_and_are_marked(tmp_path):
     files = [touch(tmp_path / "a" / "EC958.fasta"), touch(tmp_path / "b" / "EC958.fna.gz"),
              touch(tmp_path / "c" / "ec958.fa"), touch(tmp_path / "d" / "Other.fas")]
     plan = core.plan_genomes(files)
     # Case-insensitive, because Windows folders are.
-    assert [g.name for g in plan] == ["EC958", "EC958_2", "ec958_3", "Other"]
-    assert [g.renamed for g in plan] == [False, True, True, False]
+    assert [g.name for g in plan] == ["a_EC958", "b_EC958", "c_ec958", "Other"]
+    assert [g.renamed for g in plan] == [True, True, True, False]
     assert plan[1].base == "EC958" and plan[1].path == files[1]
-    assert list(core.name_genomes(files)) == ["EC958", "EC958_2", "ec958_3", "Other"]
+    assert list(core.name_genomes(files)) == ["a_EC958", "b_EC958", "c_ec958", "Other"]
 
 
 def test_a_suffixed_name_is_never_reused(tmp_path):
     names = [g.name for g in core.plan_genomes(
-        [tmp_path / "x.fasta", tmp_path / "x_2.fasta", tmp_path / "y" / "x.fasta"])]
+        [tmp_path / "x.fasta", tmp_path / "x_2.fasta", tmp_path / "x.fna"])]
     assert names == ["x", "x_2", "x_3"]
 
 
@@ -272,14 +272,14 @@ def test_one_failed_genome_does_not_stop_the_others(tmp_path, monkeypatch):
     result = core.analyse(files, tmp_path / "out", cumulative=True,
                           settings=core.Settings(min_identity=88, threads=2),
                           on_genome=lambda e: events.append((e.genome.name, e.status)))
-    assert [r[0] for r in _FakePipeline.runs] == ["S1", "bad", "S1_2"]
+    assert [r[0] for r in _FakePipeline.runs] == ["in_S1", "bad", "other_S1"]
     assert {r[1:] for r in _FakePipeline.runs} == {(88, 2)}
     assert [e for e in events if e[1] != "running"] == [
-        ("S1", "done"), ("bad", "failed"), ("S1_2", "done")]
-    assert events[0] == ("S1", "running")
+        ("in_S1", "done"), ("bad", "failed"), ("other_S1", "done")]
+    assert events[0] == ("in_S1", "running")
     assert result.failed == {"bad": "cannot read this assembly"}
-    assert sorted(result.workbooks) == ["S1", "S1_2"]
-    for name in ("S1", "S1_2"):
+    assert sorted(result.workbooks) == ["in_S1", "other_S1"]
+    for name in ("in_S1", "other_S1"):
         assert (tmp_path / "out" / name / f"{name}.xlsx").exists()
     assert result.cumulative == tmp_path / "out" / "Cumulative_results.xlsx"
     notes = {r[0]: r[1] for r in load_workbook(result.cumulative)["Summary"].iter_rows(
