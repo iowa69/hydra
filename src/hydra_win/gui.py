@@ -1283,6 +1283,8 @@ class SettingsDialog:
                       "Decides what the Summary, the AMR genes sheet and the matrix list as "
                       "found. Everything else goes to the AMR_to_check sheet with the reason.")
         self._setting("gene_identity", current.gene_identity)
+        for event in ("<<Increment>>", "<<Decrement>>"):
+            self.spins["gene_identity"].bind(event, self._arrow)
         self._setting("gene_coverage", current.gene_coverage)
         self.count_other = tk.BooleanVar(value=current.count_other)
         self._tick("Also count genes that AMRFinderPlus does not report", self.count_other,
@@ -1305,7 +1307,9 @@ class SettingsDialog:
                            state="readonly", width=26)
         box.grid(row=self._row, column=1, columnspan=4, sticky="w")
         box.bind("<<ComboboxSelected>>", lambda _e: self.use_preset(self.preset.get()))
-        box.bind("<MouseWheel>", lambda _e: "break")   # scrolling must not change a setting
+        # Scrolling must not change a setting.
+        for event, step in (("<MouseWheel>", None), ("<Button-4>", -1), ("<Button-5>", 1)):
+            box.bind(event, lambda e, step=step: (self._wheel(e, step), "break")[1])
         self._row += 1
         self._setting("identity", current.min_identity)
         self._setting("coverage", current.min_coverage)
@@ -1321,7 +1325,7 @@ class SettingsDialog:
         self._setting("threads", current.threads)
         self._section("What Automatic means", core.explain_automatic())
 
-        win.bind("<Return>", lambda _e: self.ok())
+        win.bind("<Return>", self._enter)
         win.bind("<Escape>", lambda _e: self.cancel())
         for event, step in (("<MouseWheel>", None), ("<Button-4>", -1), ("<Button-5>", 1)):
             win.bind(event, lambda e, step=step: self._wheel(e, step))
@@ -1356,6 +1360,13 @@ class SettingsDialog:
         y = max(top, min(y, bottom - height - title_bar))
         win.geometry(f"{width}x{height}+{x}+{y}")
         win.minsize(min(width, int(480 * self.app.scale)), min(height, int(320 * self.app.scale)))
+
+    def _enter(self, event) -> None:
+        """Enter presses the button that has the focus; anywhere else it means OK."""
+        if isinstance(event.widget, ttk.Button):
+            event.widget.invoke()
+        else:
+            self.ok()
 
     def _wheel(self, event, step) -> None:
         if step is None:
@@ -1393,7 +1404,7 @@ class SettingsDialog:
         if key in self.ROWS:
             label, unit, low, high = self.ROWS[key]
         self.auto[key] = tk.BooleanVar(value=value is None)
-        self.vars[key] = tk.StringVar(value="" if value is None else f"{value:g}")
+        self.vars[key] = tk.StringVar(value="" if value is None else self._text(value))
         ttk.Label(self.page, text=label, style="Bold.Card.TLabel").grid(
             row=r, column=0, sticky="w", pady=int(3 * s), padx=(0, int(16 * s)))
         ttk.Checkbutton(self.page, text="Automatic", variable=self.auto[key],
@@ -1413,7 +1424,16 @@ class SettingsDialog:
         self.vars[key].trace_add("write", lambda *_: self._update())
         self._row += 1
 
+    def _arrow(self, _event) -> str | None:
+        """The arrows step a number; Tk would turn "varies" into 0, which nobody chose."""
+        return None if self.vars["gene_identity"].get().strip()[:1].isdigit() else "break"
+
     # --------------------------------------------------------------- values
+    @staticmethod
+    def _text(value) -> str:
+        """*value* as its box shows it, read back unchanged ({:g} gives 1e+06)."""
+        return str(value).removesuffix(".0")
+
     def set(self, key: str, value: str | None) -> None:
         """Set one value as a user would (None ticks Automatic)."""
         self.auto[key].set(value is None)
@@ -1443,12 +1463,19 @@ class SettingsDialog:
         if self.auto[key].get():
             return ""
         try:
-            self.parse(skip=[other for other in self.vars if other != key])
+            alone = self.parse(skip=[other for other in self.vars if other != key])
         except core.SettingsError as exc:
             # Judged alone, a value can seem to contradict an Automatic one.
             if key != "partial_coverage" or not self._is_percent(key):
                 return str(exc)
-        return ""
+            return ""
+        if alone != core.Settings(count_other=self.count_other.get()):
+            return ""
+        # Blank is read as Automatic, but the row says a value is set.
+        name, _, kind = key.partition(".")
+        label = (f"{core._short(name)} {kind}" if kind else
+                 core.PERCENT_LABELS.get(self.FIELDS.get(key, key), self.ROWS[key][0]))
+        return f"{label} has no value. Type one, or tick Automatic"
 
     def _is_percent(self, key: str) -> bool:
         try:
@@ -1494,11 +1521,11 @@ class SettingsDialog:
         if "." in key:
             name, kind = key.split(".")
             value, source = shown.cutoff(name, kind)
-            return f"{value:g}", {"all": "same as every database",
-                                  "counted": "lowered to match which genes count",
-                                  "own": ""}.get(source, "this database's usual cut-off")
+            return self._text(value), {"all": "same as every database",
+                                       "counted": "lowered to match which genes count",
+                                       "own": ""}.get(source, "this database's usual cut-off")
         if key in ("identity", "coverage"):
-            return f"{shown.resolved(self.FIELDS[key]):g}", core.automatic_text(key)
+            return self._text(shown.resolved(self.FIELDS[key])), core.automatic_text(key)
         if key == "gene_identity":
             # 90 would be wrong here: entering it loosens the many families NCBI
             # holds to 98%.
@@ -1509,7 +1536,7 @@ class SettingsDialog:
             return self.VARIES, ("NCBI's own cut-off for each gene family (50-99%); "
                                  f"{calls.CONFIDENT_IDENTITY:g}% where it sets none")
         value = shown.resolved(key)
-        return f"{value:g}", {
+        return self._text(value), {
             "gene_coverage": "a complete gene, as AMRFinderPlus defines it",
             "partial_coverage": ("AMRFinderPlus's own limit" if shown.gene_coverage is None
                                  or shown.gene_coverage >= 50
@@ -1527,12 +1554,9 @@ class SettingsDialog:
         self._update()
 
     def ok(self) -> bool:
-        try:
-            settings = self.parse()
-        except core.SettingsError as exc:
-            self.error.configure(text=str(exc))
+        if not self._update():         # which also shows what is wrong
             return False
-        self.app.apply_settings(settings)
+        self.app.apply_settings(self.parse())
         self.close()
         return True
 
