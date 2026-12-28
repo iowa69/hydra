@@ -19,6 +19,10 @@ One release for every platform: the Windows application and the `hydra` command 
 - About 120 VFDB genes were reported by record number (`VFG037231`) instead of by name (*basI*). Virulence hits now also carry their factor and category.
 - Protein databases installed by an older version kept lengths that were slightly too long, so a complete gene could read as partial. HYDRA-Win's repair looked in the wrong folder; the `hydra` command now tells you to run `hydra db update protein`.
 - Heatmaps in the HTML report were not clustered.
+- If a file disappeared before a run, one genome's results could appear on another genome's row.
+- A different assembly with the same file name replaced an earlier report without a word. It now gets its own name (`contigs_2`). Reports made before 1.5.0 do not say which file they came from, so the first re-run into an old results folder also writes `_2`.
+- A genome's workbook left open in Excel made its finished analysis count as failed. It now goes into `Cumulative_results.xlsx`, and the window says which workbook was not saved.
+- **Remove selected** no longer selects other genomes, quitting stops the search and cleans up, and one unreadable file no longer hides the rest of a folder.
 
 **Known issues in the Windows application, to be fixed in 1.5.1**
 

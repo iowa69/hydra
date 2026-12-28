@@ -133,8 +133,6 @@ def test_macos_companion_files_are_not_genomes(tmp_path):
 
 
 # ------------------------------------------------------------ exit code (B51)
-@pytest.mark.skipif(not hasattr(core, "plan_inputs"),
-                    reason="core.analyse does not report missing inputs yet")
 def test_a_missing_input_is_reported_and_fails_the_command(engine, tmp_path, capsys):
     good = fasta(tmp_path / "good.fasta")
     missing = [tmp_path / "typo.fasta", tmp_path / "batch2" / "*.fna", tmp_path / "nofolder"]
