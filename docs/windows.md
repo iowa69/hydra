@@ -5,7 +5,7 @@
 <p align="center"><b>Giovanni Lorenzin · IOWA-BioTech</b></p>
 
 <p align="center">
-  <a href="https://github.com/iowa69/hydra/releases/latest/download/HYDRA-Win-windows-x64.zip">
+  <a href="https://github.com/iowa69/hydra/releases/download/v1.5.0beta/HYDRA-Win-windows-x64.zip">
     <img src="https://img.shields.io/badge/%E2%AC%87%20Download%20HYDRA--Win%20for%20Windows-2ea44f?style=for-the-badge" alt="Download HYDRA-Win for Windows" height="56">
   </a>
   <br>
@@ -44,7 +44,10 @@ works, and every result says what could not be done. See
 
 **1. Add your genomes.** Drag FASTA files or folders onto the window, or click
 **Add files…** or **Add folder…**. Each genome gets a row. *Sample* is the name its
-results will be saved under.
+results will be saved under: the name of the file. Files with the same name, such as the
+`contigs.fasta` SPAdes writes for every sample, also get the name of their folder:
+`S1\contigs.fasta` and `S2\contigs.fasta` become `S1_contigs` and `S2_contigs`. A name of
+more than 100 characters loses its middle, shown as `..`, and keeps its start and its end.
 
 <p align="center"><img src="screenshots/window-1-empty.png" alt="The empty HYDRA-Win window" width="860"></p>
 
@@ -72,6 +75,13 @@ row says *Failed*, the log says why, and the other genomes carry on.
 **4. Open the results.** Double-click a finished row to open its workbook, or click
 **Open results folder**. Each genome has its own folder:
 `<results folder>\<sample>\<sample>.xlsx`.
+
+A file that already has a report in the results folder keeps that name, and only a new run of
+the same file replaces the report. If another file has the name, the folder is added
+(`S3_contigs`), or a number if that is not enough (`contigs_2`); the log says so with the full
+path. The same file means the same path: a new assembly saved over the old one replaces its
+report. Each folder has a `hydra-win-source.txt` with the full path of the assembly; leave it
+out if you share the folder and the path is private.
 
 ## Read your results correctly
 
@@ -173,7 +183,9 @@ download worked:
 2. On this PC, click **Databases…** → **Import from folder…** and choose that folder.
 
 Until then, analyses still run with everything else, MLST included, and every Summary
-lists what was not done.
+lists what was not done. A download that failed is tried again when
+HYDRA-Win starts, when you click **Retry download**, and by a run after four hours. The log
+gives the reason each time.
 
 ### A genome failed
 
@@ -182,7 +194,7 @@ give the reason. The other genomes are not affected.
 
 ### Upgrading to a new version
 
-Unzip the new version into its own folder. The databases an earlier version downloaded
+Close the old version, then unzip the new one into its own folder. The databases an earlier version downloaded
 are reused. If they are not found, the first-launch download runs again, or you can
 import them from the old folder with **Import from folder…**.
 
@@ -247,8 +259,8 @@ This runs exactly what the window runs.
 | `--import-db FOLDER` | Install the first-launch databases from a folder copied from another PC, then exit |
 | `--version` | Print the version |
 
-FASTQ files are skipped with one warning. The exit code is non-zero if any genome
-failed.
+FASTQ files are skipped with one warning. The exit code is non-zero if a genome
+failed, an input was missing or could not be read, or a workbook could not be saved.
 
 ## More detail
 

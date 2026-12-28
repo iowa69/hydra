@@ -24,11 +24,16 @@ logged and recorded per database (:mod:`hydra_win.databases`).
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import logging
 import os
 import socket
 import ssl
 import subprocess
+import tarfile
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -48,18 +53,47 @@ _proxy_cache: dict[str, str | None] = {}
 #: install is over a thousand files from one host; once the direct route has
 #: timed out and another worked, the rest go straight to the one that works.
 _route: dict[str, str] = {}
-#: host -> consecutive downloads for which every route failed. After a few, the
-#: host is treated as unreachable and later files fail at once with the reason.
-_dead: dict[str, int] = {}
+#: host -> (attempts in a row for which every route failed, when the first of them
+#: failed, when the host may be asked again; 0 while it has not been given up on).
+#: A host is given up on after DEAD_AFTER such attempts spread over DEAD_SECONDS:
+#: three parallel workers failing in the same moment are one short outage. Later
+#: files then fail with the reason and without a request, except for one attempt
+#: every DEAD_SECONDS to see whether the host is back.
+_dead: dict[str, tuple[int, float, float]] = {}
 _dead_reason: dict[str, str] = {}
+_dead_lock = threading.Lock()
 DEAD_AFTER = 3
+DEAD_SECONDS = 30.0
 #: The Windows-only routes are tried only on Windows (a flag so tests can set it).
 WINDOWS = os.name == "nt"
 
 
+class DownloadError(HydraError):
+    """A failed download. ``reason`` is the finished text for the user."""
+
+    def __init__(self, url: str, reason: str, detail: str = "", status: int = 0):
+        super().__init__(f"could not download {url}: {reason}{detail}")
+        self.reason = reason
+        self.status = status
+
+
+def reset() -> None:
+    """Forget which hosts and routes failed: the network may have changed since."""
+    with _dead_lock:
+        _dead.clear()
+        _dead_reason.clear()
+    _route.clear()
+    _proxy_cache.clear()
+
+
 def install() -> None:
-    """Route upstream's downloads through this module (idempotent)."""
+    """Route upstream's downloads through this module.
+
+    Called at the start of every batch of downloads, so a retry asks the network
+    again; the patching itself is done once.
+    """
     global _installed, _truststore
+    reset()
     if _installed:
         return
     _installed = True
@@ -80,17 +114,64 @@ def install() -> None:
     original = upstream_fetch._get_once
 
     def get_once(url: str, dest: Path, progress=None) -> Path:
-        return fetch_once(url, dest, progress, _first=original)
+        try:
+            return fetch_once(url, dest, progress, _first=original)
+        except BaseException:
+            # Upstream takes an MLST file that exists for a complete one.
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
+            raise
 
     upstream_fetch._get_once = get_once
+    # The modules with a first-launch download have download helpers of their own.
+    from hydra_amr.typing.organisms import (  # noqa: PLC0415
+        _hinf_nmen_common, ecoli, saureus)
+
+    saureus._get = _organism_get
+    _hinf_nmen_common.download = _organism_get
+    ecoli._download = lambda url, dest: _organism_get(url, dest, attempts=1)
+
+
+def _organism_get(url: str, dest: Path, attempts: int = 4) -> Path:
+    """The organism modules' download helper, with their retry rules, over every route."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # The modules take a file that exists for a complete one, and any file in the
+    # folder of a database for that database: a part left behind must be outside it.
+    part = dest.parent.with_name(f".{dest.name}.part")
+    try:
+        for attempt in range(attempts):
+            try:
+                fetch_once(url, part, _first=_direct)
+                break
+            except DownloadError as exc:
+                throttled = exc.status == 429
+                if attempt + 1 == attempts or (400 <= exc.status < 500 and not throttled):
+                    raise
+                time.sleep((5.0 if throttled else 1.5) * (attempt + 1))
+        part.replace(dest)
+    finally:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+    return dest
+
+
+def _direct(url: str, dest: Path, progress=None) -> Path:
+    """Plain urllib. Unlike upstream's fetcher it takes a refusal (403) as the answer."""
+    try:
+        return _save(urllib.request.build_opener(), url, dest)
+    except (urllib.error.URLError, OSError) as exc:
+        raise HydraError(f"could not download {url}: {exc}") from exc
 
 
 def describe_failure(exc: BaseException) -> str:
     """One plain-language reason for a failed download."""
     seen = set()
-    while isinstance(exc, HydraError) and exc.__cause__ is not None and id(exc) not in seen:
+    while (isinstance(exc, HydraError) and not isinstance(exc, DownloadError)
+           and exc.__cause__ is not None and id(exc) not in seen):
         seen.add(id(exc))
         exc = exc.__cause__
+    if isinstance(exc, DownloadError):
+        return exc.reason
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code == 407:
             return "the proxy server requires authentication (HTTP 407)"
@@ -111,8 +192,16 @@ def describe_failure(exc: BaseException) -> str:
         return "the connection was refused"
     if isinstance(reason, ConnectionResetError):
         return "the connection was reset (often a firewall or proxy)"
-    if isinstance(reason, OSError) and "proxy" in str(reason).lower():
+    if isinstance(reason, OSError) and ("proxy" in str(reason).lower()
+                                        or "tunnel connection failed" in str(reason).lower()):
         return f"the proxy refused the connection ({_short(reason)})"
+    if isinstance(reason, http.client.IncompleteRead):
+        return "the connection was cut before the download was complete"
+    if isinstance(reason, http.client.HTTPException):
+        return f"the answer was not valid HTTP ({_short(reason) or type(reason).__name__})"
+    if isinstance(reason, (tarfile.TarError, EOFError)):
+        return ("the downloaded file is not a complete archive; the download was cut short, or a "
+                "firewall or proxy sent a web page instead of the file")
     if isinstance(reason, HydraError):
         return _short(reason)
     return _short(reason) or type(reason).__name__
@@ -136,7 +225,7 @@ def _system_proxy(url: str) -> str | None:
     proxy = None
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                             capture_output=True, text=True, timeout=30,
+                             capture_output=True, encoding="oem", errors="replace", timeout=30,
                              stdin=subprocess.DEVNULL, creationflags=0x08000000)
         proxy = (out.stdout or "").strip() or None
     except (OSError, subprocess.SubprocessError) as exc:
@@ -150,6 +239,10 @@ def _system_proxy(url: str) -> str | None:
 def _via_proxy(url: str, dest: Path, proxy: str) -> Path:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(
         {"http": proxy, "https": proxy}))
+    return _save(opener, url, dest)
+
+
+def _save(opener: urllib.request.OpenerDirector, url: str, dest: Path) -> Path:
     request = urllib.request.Request(url, headers={"User-Agent": upstream_fetch.USER_AGENT})
     with opener.open(request, timeout=TIMEOUT) as response, open(dest, "wb") as handle:
         while True:
@@ -157,7 +250,12 @@ def _via_proxy(url: str, dest: Path, proxy: str) -> Path:
             if not block:
                 break
             handle.write(block)
-    if dest.stat().st_size == 0:
+        expected = response.headers.get("Content-Length")
+    size = dest.stat().st_size
+    # http.client does not report a connection closed early when read in blocks.
+    if expected and expected.isdigit() and size != int(expected):
+        raise HydraError(f"the connection was cut after {size} of {expected} bytes")
+    if size == 0:
         raise HydraError(f"{url} returned an empty file")
     return dest
 
@@ -172,36 +270,61 @@ def _via_windows(url: str, dest: Path) -> Path:
               f"$w.Headers.Add('User-Agent','{upstream_fetch.USER_AGENT}');"
               "$w.DownloadFile($env:HYDRA_URL,$env:HYDRA_DEST)")
     env = dict(os.environ, HYDRA_URL=url, HYDRA_DEST=str(dest))
+    # PowerShell writes its errors in the OEM code page, not in UTF-8.
     out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                         capture_output=True, text=True, timeout=TIMEOUT * 3, env=env,
+                         capture_output=True, encoding="oem", errors="replace",
+                         timeout=TIMEOUT * 3, env=env,
                          stdin=subprocess.DEVNULL, creationflags=0x08000000)
     if out.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         message = (out.stderr or out.stdout or "").strip().splitlines()
-        raise HydraError(f"Windows downloader failed: {message[0] if message else out.returncode}")
+        raise HydraError(message[0] if message else f"exit code {out.returncode}")
     return dest
+
+
+def _given_up(host: str) -> bool:
+    """Whether to leave *host* alone for now. After each wait one caller may try it again."""
+    now = time.monotonic()
+    with _dead_lock:
+        count, since, retry_at = _dead.get(host, (0, 0.0, 0.0))
+        if now < retry_at:
+            return True
+        if retry_at:
+            _dead[host] = (count, since, now + DEAD_SECONDS)
+        return False
+
+
+def _all_routes_failed(host: str, reason: str) -> None:
+    now = time.monotonic()
+    with _dead_lock:
+        count, since, _ = _dead.get(host, (0, now, 0.0))
+        count += 1
+        dead = count >= DEAD_AFTER and now - since >= DEAD_SECONDS
+        _dead[host] = (count, since, now + DEAD_SECONDS if dead else 0.0)
+        _dead_reason[host] = reason
 
 
 def fetch_once(url: str, dest: Path, progress=None, *, _first=None) -> Path:
     """One download attempt: urllib, then the Windows proxy, then Windows itself."""
     first = _first or upstream_fetch._get_once
     host = urlsplit(url).netloc
-    if _dead.get(host, 0) >= DEAD_AFTER:
-        raise HydraError(f"could not download {url}: {_dead_reason.get(host, 'unreachable')} "
-                         f"(gave up on {host} after {DEAD_AFTER} failed downloads)")
+    if _given_up(host):
+        raise DownloadError(url, _dead_reason.get(host, "unreachable"),
+                            f" (gave up on {host} for now after repeated failures)")
     reason = ""
     if _route.get(host, "direct") == "direct":
         try:
             result = first(url, dest, progress)
-            _route[host], _dead[host] = "direct", 0
+            _route[host] = "direct"
+            _dead.pop(host, None)
             return result
-        except HydraError as exc:
+        except (HydraError, http.client.HTTPException) as exc:
             reason = describe_failure(exc)
             cause = exc.__cause__
             if isinstance(cause, urllib.error.HTTPError) and cause.code != 407:
                 # The server answered: a different route would get the same answer.
-                raise HydraError(f"could not download {url}: {reason} ({cause})") from exc
+                raise DownloadError(url, reason, f" ({cause})", cause.code) from exc
             if not WINDOWS:
-                raise HydraError(f"could not download {url}: {reason}") from exc
+                raise DownloadError(url, reason) from exc
             LOG.debug("direct download of %s failed (%s); trying the Windows network "
                       "settings", url, reason)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -209,24 +332,30 @@ def fetch_once(url: str, dest: Path, progress=None, *, _first=None) -> Path:
     if proxy and _route.get(host) in (None, "direct", "proxy"):
         try:
             result = _via_proxy(url, dest, proxy)
-            _route[host], _dead[host] = "proxy", 0
+            _route[host] = "proxy"
+            _dead.pop(host, None)
             return result
-        except (urllib.error.URLError, OSError, HydraError) as exc:
-            LOG.debug("via proxy %s: %s", proxy, describe_failure(exc))
-            reason = reason or describe_failure(exc)
+        except (urllib.error.URLError, OSError, HydraError, http.client.HTTPException) as exc:
+            answer = f"through the proxy {proxy}: {describe_failure(exc)}"
+            LOG.debug("%s", answer)
+            if isinstance(exc, urllib.error.HTTPError) and exc.code != 407:
+                # As above: the server answered.
+                raise DownloadError(url, answer, f" ({exc})", exc.code) from exc
+            reason = f"{answer}; without the proxy: {reason}" if reason else answer
     try:
         result = _via_windows(url, dest)
         if _route.get(host) != "windows":
             LOG.info("downloading from %s through Windows' own downloader", host)
-        _route[host], _dead[host] = "windows", 0
+        _route[host] = "windows"
+        _dead.pop(host, None)
         return result
     except (OSError, subprocess.SubprocessError, HydraError) as exc:
-        _dead[host] = _dead.get(host, 0) + 1
-        reason = reason or _short(exc)
-        _dead_reason[host] = reason
+        windows = "timed out" if isinstance(exc, subprocess.TimeoutExpired) else _short(exc)
+        windows = f"Windows' own downloader failed: {windows}"
+        reason = f"{reason}; {windows}" if reason else windows
+        _all_routes_failed(host, reason)
         _route.pop(host, None)
-        raise HydraError(f"could not download {url}: {reason} (Windows' own downloader also "
-                         f"failed: {_short(exc)})") from exc
+        raise DownloadError(url, reason) from exc
 
 
 def environment() -> dict:

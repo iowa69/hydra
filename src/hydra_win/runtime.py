@@ -12,7 +12,8 @@ Layout of an unzipped release::
 The application folder is the "home" when it is writable, which is the normal
 case for a portable app unzipped into Downloads or onto the Desktop. When it is
 not (for example under Program Files), the home moves to
-``%LOCALAPPDATA%\\Hydra-win`` and the bundled database is copied there once.
+``%LOCALAPPDATA%\\Hydra-win`` and the bundled databases are copied there, again
+for each one that a newer version brings.
 
 Environment overrides, used by tests and CI:
 ``HYDRA_WIN_HOME`` (home), ``HYDRA_WIN_DB`` (database root),
@@ -21,13 +22,20 @@ Environment overrides, used by tests and CI:
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import shutil
 import sys
+import threading
+import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import winsafe
+
+LOG = logging.getLogger("hydra")
 
 #: Folder name under %LOCALAPPDATA% (and the other fallbacks) for the home when
 #: the application folder is not writable. Kept as v0.1.0 spelled it so the
@@ -80,6 +88,7 @@ class Runtime:
 
 
 _current: Runtime | None = None
+_prepare_lock = threading.Lock()
 
 
 def _home_candidates() -> list[Path]:
@@ -136,11 +145,313 @@ def _find_blast() -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
+@contextmanager
+def _locked(path: Path):
+    """Keep other HYDRA-Win processes out. The system frees the lock of one that dies."""
+    with open(path, "a+b") as handle:
+        waiting = False
+        while not _try_lock(handle):
+            if not waiting:
+                LOG.info("another HYDRA-Win is preparing the databases; waiting for it")
+                waiting = True
+            time.sleep(0.2)
+        yield
+
+
+def _try_lock(handle) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415 - Windows only
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415 - not on Windows
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    except OSError:  # a disk without file locks: carry on as if alone
+        return True
+    return True
+
+
+@contextmanager
+def using_databases(db_root: Path):
+    """Held while a run reads the databases. Another version of the app that brings
+    newer ones does not replace them meanwhile: a run would look up what it finds in
+    the new files in the lists it read from the old ones."""
+    marker = db_root / f".in-use-{os.getpid()}-{threading.get_ident()}"
+    handle = None
+    with suppress(OSError):  # a folder this account cannot write to: run without it
+        with _locked(db_root / ".seeding.lock"):  # let a replacement under way finish
+            _in_use(db_root)  # clears what killed runs left
+            handle = open(marker, "a+b")  # noqa: SIM115 - closed below
+            _try_lock(handle)
+    try:
+        yield
+    finally:
+        if handle is not None:
+            handle.close()
+            with suppress(OSError):
+                marker.unlink()
+
+
+def _in_use(db_root: Path) -> bool:
+    for marker in db_root.glob(".in-use-*"):
+        try:
+            with open(marker, "a+b") as handle:
+                if not _try_lock(handle):
+                    return True
+            marker.unlink()  # its run was killed
+        except OSError:
+            continue
+    return False
+
+
+def _patiently(action, *args) -> None:
+    """Run *action*, again for a few seconds while Windows refuses it: a virus
+    scanner or the search indexer holds files open that were just written."""
+    for wait in (0.2, 0.5, 1.0, 2.0, None):
+        try:
+            action(*args)
+            return
+        except PermissionError:
+            if wait is None or os.name != "nt":
+                raise
+            time.sleep(wait)
+
+
+def _swap_in(pairs: list[tuple[Path, Path]]) -> None:
+    """Move finished copies to their places, or leave every place as it was."""
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for new, target in pairs:
+            old = new.with_name(new.name + "-old")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_dir():  # a file is replaced in one step
+                _patiently(os.replace, target, old)
+            moved.append((old, target))
+            _patiently(os.replace, new, target)
+    except OSError:
+        for old, target in moved:
+            if old.exists():
+                shutil.rmtree(target, ignore_errors=True)
+                _patiently(os.replace, old, target)
+        raise
+    for old, _target in moved:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _same_files(source: Path, target: Path) -> bool:
+    """Whether *target* holds every file of *source*, at its size."""
+    for path in source.rglob("*"):
+        if path.is_file():
+            copy = target / path.relative_to(source)
+            if not copy.is_file() or copy.stat().st_size != path.stat().st_size:
+                return False
+    return True
+
+
+def _record(store, entries: dict, **fields) -> None:
+    """Add to the manifest of *store*, keeping the dates of *entries*."""
+    if store.manifest_path.exists():
+        store.manifest(refresh=True)
+    store.manifest()["databases"].update(entries)
+    store.manifest().update(fields)
+    _patiently(store._save_manifest)
+
+
+def _cut_short(manifest: Path) -> bool:
+    """Whether a manifest was read and is not JSON. One that cannot be read at the
+    moment, because another program has it open, is not a damaged one."""
+    try:
+        json.loads(manifest.read_bytes())
+    except ValueError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_seeded(home, in_zip: dict, built: str, organism_folders: list[Path]) -> bool:
+    """Whether nothing of the zip is newer than, or missing from, what is here."""
+    from hydra_amr.utils import HydraError  # noqa: PLC0415
+
+    try:
+        entries = home.installed()
+        seeded = home.manifest().get("seeded", "")
+        return (bool(seeded) and seeded >= built
+                and all((home.root / folder).is_dir() for folder in organism_folders)
+                and all(home.is_installed(name)
+                        and entries[name].get("installed", "") >= entry.get("installed", "")
+                        for name, entry in in_zip.items()))
+    except HydraError:
+        return False
+
+
+def _seed(bundled: Path, db_root: Path) -> None:
+    """Bring a home outside the application folder up to date with the zip.
+
+    A database is copied under a temporary name, swapped in whole and only then
+    recorded in the manifest, so a copy that was interrupted is never taken for
+    a database and the next start finishes it. Replaced are databases older than
+    the zip's, and those of the same date that lack some of its files (the copy
+    of an earlier version, cut short). What the zip does not carry stays, and so
+    does a database downloaded after the zip was built.
+    """
+    from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
+    from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
+    from hydra_amr.utils import HydraError  # noqa: PLC0415
+
+    from . import databases  # noqa: PLC0415
+
+    try:
+        in_zip = DatabaseStore(bundled).installed()
+    except HydraError as exc:
+        raise HydraError(f"the databases in {bundled} are damaged; extract the HYDRA-Win "
+                         "zip again") from exc
+    built = max((entry.get("installed", "") for name, entry in in_zip.items()
+                 if name in databases.BUNDLED), default="")
+    # Organism typing data is judged by its files, below.
+    in_zip = {name: entry for name, entry in in_zip.items() if not name.startswith("typing-")}
+    folders = [organisms.get(route.key).root(Path(organisms.DB_SUBDIR))
+               for route in databases.ORGANISM_ROUTES]
+    folders = [folder for folder in folders if (bundled / folder).is_dir()]
+    db_root.mkdir(parents=True, exist_ok=True)
+    lock = db_root / ".seeding.lock"
+    # Before the lock is taken: this account may not be able to write here.
+    if _is_seeded(DatabaseStore(db_root), in_zip, built, folders):
+        return
+    try:
+        open(lock, "a+b").close()
+    except OSError as exc:
+        home = DatabaseStore(db_root)
+        if all(home.is_installed(name) for name in in_zip):
+            LOG.warning("the databases in %s are not those of this version, and this account "
+                        "cannot replace them (%s); using them as they are", db_root,
+                        exc.strerror or exc)
+            return
+        raise HydraError(f"cannot write to {db_root} ({exc.strerror or exc}), where the "
+                         "databases have to be copied. Extract the HYDRA-Win zip into a folder "
+                         "of your own, such as Documents") from exc
+    with _locked(lock):
+        home = DatabaseStore(db_root)
+        for wait in (0.5, 1.0, 2.0, None):
+            try:
+                home.manifest()
+                break
+            except HydraError as exc:
+                if _cut_short(home.manifest_path):
+                    # By an interrupted copy: what the zip holds is copied again.
+                    _patiently(os.replace, home.manifest_path, db_root / "manifest.json.damaged")
+                    home = DatabaseStore(db_root)
+                    break
+                if wait is None:
+                    raise HydraError(f"cannot read {home.manifest_path}. Close the program that "
+                                     "has it open and start HYDRA-Win again") from exc
+                time.sleep(wait)
+        if _is_seeded(home, in_zip, built, folders):
+            return
+        if _in_use(db_root):
+            raise HydraError("another HYDRA-Win is analysing genomes with the databases of an "
+                             "earlier version. Start this one again when it has finished")
+        # "seeded": the date of the newest zip copied here completely.
+        seeded = home.manifest().get("seeded", "")
+        work = db_root / ".seeding"
+        shutil.rmtree(work, ignore_errors=True)
+        if work.exists():  # a leftover that cannot be deleted must not be in the way
+            work = db_root / f".seeding-{os.getpid()}-{time.time_ns()}"
+        LOG.info("copying the databases of this version to %s", db_root)
+        try:
+            for name, entry in in_zip.items():
+                _seed_database(bundled, home, name, entry, work)
+            for route in databases.ORGANISM_ROUTES:
+                _seed_organism(bundled, home, route, built, work)
+            _copy_notices(bundled, db_root)
+            if set(home.installed()) - set(in_zip):  # what was downloaded on this PC
+                databases._refresh_notice(home)
+            _record(home, {}, seeded=max(seeded, built))
+        except OSError as exc:
+            # copytree collects one (source, target, reason) per file.
+            errors = exc.args[0] if isinstance(exc, shutil.Error) and exc.args else None
+            reason = errors[0][-1] if isinstance(errors, list) and errors else exc
+            raise HydraError(f"could not copy the databases to {db_root} ({reason}). Free some "
+                             "disk space, close any other HYDRA-Win and start it again") from exc
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _copy_notices(bundled: Path, db_root: Path) -> None:
+    try:
+        if (bundled / "licences").is_dir():
+            shutil.copytree(bundled / "licences", db_root / "licences", dirs_exist_ok=True)
+        if (bundled / "DATABASES.txt").exists():
+            shutil.copy2(bundled / "DATABASES.txt", db_root / "DATABASES.txt")
+    except OSError as exc:  # open in another program: no reason to stop
+        LOG.warning("could not copy the database notices: %s", exc)
+
+
+def _seed_database(bundled: Path, home, name: str, entry: dict, work: Path) -> None:
+    # The DNA point-mutation references belong to 'protein' but live beside it.
+    parts = [entry["path"]] + (["mutation"] if entry.get("kind") == "prot" else [])
+    parts = [part for part in parts if (bundled / part).is_dir()]
+    if entry["path"] not in parts:
+        return
+    if home.is_installed(name):
+        date, mine = entry.get("installed", ""), home.installed()[name].get("installed", "")
+        if mine > date or (mine == date and all(
+                _same_files(bundled / part, home.root / part) for part in parts)):
+            return
+    LOG.info("copying database %s", name)
+    pairs = [(work / name / str(index), home.root / part) for index, part in enumerate(parts)]
+    for part, (new, _target) in zip(parts, pairs):
+        shutil.copytree(bundled / part, new)
+    _swap_in(pairs)
+    _record(home, {name: entry})
+
+
+def _seed_organism(bundled: Path, home, route, built: str, work: Path) -> None:
+    """The zip's part of one organism's typing data. The databases downloaded on
+    this PC (spa, cap, ShigEiFinder) are folders beside it and are not touched."""
+    from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
+
+    entry = organisms.get(route.key)
+    theirs, ours = bundled / organisms.DB_SUBDIR, home.root / organisms.DB_SUBDIR
+    source, target = entry.root(theirs), entry.root(ours)
+    if not source.is_dir():
+        return
+    date = home.manifest().get("seeded", "")
+    if not route.download:
+        # Only a download records a module in the manifest. For a module that
+        # is part zip, part download, that date says nothing about the zip's part.
+        date = max(date, home.installed().get(f"typing-{route.key}", {}).get("installed", ""))
+    if (date > built and target.is_dir()) or (date == built and _same_files(source, target)):
+        return
+    LOG.info("copying %s typing data", entry.title)
+    staged = work / route.key
+    shutil.copytree(source, staged)
+    pairs = [(staged, target)]
+    if route.download:
+        pairs = [(staged / part.name, target / part.name) for part in source.iterdir()
+                 if part.name not in route.download or not (target / part.name).exists()]
+    _swap_in(pairs)
+
+
 def prepare() -> Runtime:
-    """Resolve the layout, put BLAST+ on PATH and install the subprocess hook."""
+    """Resolve the layout, put BLAST+ on PATH and install the subprocess hook.
+
+    Safe to call from several threads: the first call does the work, which can
+    include copying the databases, and the others wait for it.
+    """
     global _current
-    if _current is not None:
+    with _prepare_lock:
+        if _current is None:
+            _current = _prepare()
         return _current
+
+
+def _prepare() -> Runtime:
     home, blast_cwd = _resolve_home()
     home.mkdir(parents=True, exist_ok=True)
 
@@ -151,11 +462,10 @@ def prepare() -> Runtime:
         db_root = Path(os.path.abspath(env_db))
     else:
         db_root = home / "db"
-        if bundled is not None and db_root.resolve() != bundled.resolve() \
-                and not (db_root / "manifest.json").exists():
-            # Home moved off the application folder: seed it with the bundled
-            # databases once, so first-launch downloads have somewhere to go.
-            shutil.copytree(bundled, db_root, dirs_exist_ok=True)
+        if bundled is not None and db_root.resolve() != bundled.resolve():
+            # Home moved off the application folder: the bundled databases go
+            # there, next to the first-launch downloads.
+            _seed(bundled, db_root)
     db_root.mkdir(parents=True, exist_ok=True)
 
     work_root = home / "work"
@@ -175,9 +485,8 @@ def prepare() -> Runtime:
 
     winsafe.set_anchor(home, blast_cwd)
     winsafe.install()
-    _current = Runtime(home=home, db_root=db_root, work_root=work_root,
-                       blast_dir=blast_dir, bundled_db=bundled, blast_cwd=blast_cwd)
-    return _current
+    return Runtime(home=home, db_root=db_root, work_root=work_root,
+                   blast_dir=blast_dir, bundled_db=bundled, blast_cwd=blast_cwd)
 
 
 def reset() -> None:

@@ -33,8 +33,13 @@ def _source_store(root):
     store = DatabaseStore(root)
     (root / "mlst" / "pubmlst" / "klebsiella").mkdir(parents=True)
     (root / "mlst" / "pubmlst" / "klebsiella" / "gapA.tfa").write_text(">gapA_1\nACGT\n")
+    (root / "mlst" / "blast").mkdir()
     (root / "nucl" / "card").mkdir(parents=True)
-    (root / "nucl" / "card" / "sequences").write_text(">card~~~x\nACGT\n")
+    (root / "nucl" / "card" / "meta.tsv").write_text("seqid\tgene\ncard_000000\tx\n")
+    for fasta in ("mlst/blast/mlst.fna", "nucl/card/sequences.fna"):
+        (root / fasta).write_text(">x\nACGT\n")
+        for index in ("nhr", "nin", "nsq"):
+            (root / f"{fasta}.{index}").write_text("index")
     store.record("pubmlst", kind="mlst", path="mlst", version="2026-11-01", schemes=1)
     store.record("card", kind="nucl", path="nucl/card", version="4.0.1", sequences=1)
     return store
@@ -95,13 +100,13 @@ def test_failures_are_reported_with_their_real_reason(cause, expected):
 def test_install_records_why_a_database_failed(tmp_path, monkeypatch):
     store = DatabaseStore(tmp_path / "db")
 
-    def unreachable(name, force=False):
+    def unreachable(self, name, force=False):
         try:
             raise urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
         except urllib.error.URLError as exc:
             raise HydraError("could not download https://card.mcmaster.ca/latest/data") from exc
 
-    monkeypatch.setattr(store, "download", unreachable)
+    monkeypatch.setattr(DatabaseStore, "download", unreachable)
     errors = databases.install(store, ["card"])
     assert "could not be resolved" in errors["card"]
     row = next(r for r in databases.status(store) if r["name"] == "card")
@@ -160,6 +165,9 @@ def test_downloads_fall_back_to_windows_and_remember_what_works(tmp_path, monkey
 
 
 def test_an_unreachable_host_fails_fast_with_its_reason(tmp_path, monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
     def direct(url, dest, progress=None):
         try:
             raise urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
@@ -174,6 +182,8 @@ def test_an_unreachable_host_fails_fast_with_its_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(netfetch, "_via_windows", windows)
     monkeypatch.setattr(netfetch, "_route", {})
     monkeypatch.setattr(netfetch, "_dead", {})
+    # Each look at the clock is 20 s after the last: failures over a while, not one blip.
+    monkeypatch.setattr(netfetch, "time", SimpleNamespace(monotonic=count(1000, 20).__next__))
     for i in range(netfetch.DEAD_AFTER):
         with pytest.raises(HydraError, match="could not be resolved"):
             netfetch.fetch_once(f"https://pubmlst.example/f{i}", tmp_path / "x", _first=direct)

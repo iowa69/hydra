@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
 
 from hydra_win import __version__, core
+
+# An X input method (ibus) can hang Tk on Linux; it is read when Tk starts.
+os.environ["XMODIFIERS"] = "@im=none"
 
 tk = pytest.importorskip("tkinter")
 
@@ -85,9 +89,10 @@ def test_fastq_is_refused_with_one_notice(app, tmp_path):
 def test_duplicate_names_are_visible(app, tmp_path):
     app.add_paths([touch(tmp_path / "run1" / "S.fasta"), touch(tmp_path / "run2" / "S.fasta")])
     rows = app.table_snapshot()
-    assert [r["sample"] for r in rows] == ["S", "S_2"]
-    assert "renamed" in rows[1]["tags"] and "renamed" not in rows[0]["tags"]
-    assert "S.fasta → S_2" in app.rename_label.cget("text")
+    assert [r["sample"] for r in rows] == ["run1_S", "run2_S"]
+    assert [r["file"] for r in rows] == [str(Path(run, "S.fasta")) for run in ("run1", "run2")]
+    assert "renamed" in rows[0]["tags"] and "renamed" in rows[1]["tags"]
+    assert "S.fasta → run2_S" in app.rename_label.cget("text")
     assert str(app.run_button["state"]) == "normal"
     app.add_paths([tmp_path / "run1" / "S.fasta"])  # the same file twice is one genome
     assert len(app.files) == 2

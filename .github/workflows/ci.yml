@@ -45,7 +45,7 @@ jobs:
         if: matrix.python != '3.9'
         run: |
           pip install truststore
-          python -m pytest tests -q --ignore=tests/test_gui.py --ignore=tests/test_core.py --ignore=tests/test_lesions.py --ignore=tests/test_organism_typing_integration.py --ignore-glob='tests/test_typing_*.py'
+          python -m pytest tests -q --ignore-glob='tests/test_gui*.py' --ignore=tests/test_core.py --ignore=tests/test_lesions.py --ignore=tests/test_organism_typing_integration.py --ignore-glob='tests/test_typing_*.py'
       - name: CLI smoke test
         run: |
           hydra --version

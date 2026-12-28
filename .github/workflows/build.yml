@@ -8,12 +8,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-# One build at a time. The database build now downloads about 1200 PubMLST
-# files, and two builds doing that at once from the same egress addresses draw
-# HTTP 429: the fetcher backs off, but a scheme that still comes back
-# incomplete is dropped, and then the bundle check fails for a reason that has
-# nothing to do with the commit. A tag build is never cancelled - that one
-# publishes the release.
+# One build at a time per branch or tag; let the build of main finish before
+# pushing a tag. The database build downloads about 1200 PubMLST files, and two
+# builds doing that at once from the same egress addresses draw HTTP 429: the
+# fetcher backs off, but drops a scheme that still comes back incomplete, and
+# the bundle check then fails for a reason that has nothing to do with the
+# commit. A tag build is never cancelled - that one publishes the release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -41,11 +41,8 @@ jobs:
         # The application's tests. The engine's own tests need pandas and pysam,
         # which the Windows build leaves out; ci.yml runs those on Linux.
         run: >-
-          python -m pytest -q tests/test_app.py tests/test_calls.py tests/test_databases.py
-          tests/test_excel.py tests/test_families.py tests/test_gui.py tests/test_harmonised.py
-          tests/test_inputs.py tests/test_lesions.py tests/test_mashlite.py tests/test_merging.py
-          tests/test_organism_typing.py tests/test_paths.py tests/test_report.py
-          tests/test_settings.py tests/test_species.py tests/test_versions.py
+          python -m pytest -q -rs tests --ignore=tests/test_core.py
+          --ignore=tests/test_organism_typing_integration.py --ignore-glob=tests/test_typing_*.py
 
       - name: Version
         id: version
@@ -134,6 +131,9 @@ jobs:
           clean/bin/hydra run --help > /dev/null
           expected=$(sed -n 's/^version = "\(.*\)"/\1/p' "$GITHUB_WORKSPACE/pyproject.toml")
           grep -qF "$expected" <<< "$version"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$expected" ]]; then
+            echo "tag ${GITHUB_REF#refs/tags/} does not match version $expected"; exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: hydra-packages
@@ -165,8 +165,12 @@ jobs:
           # version was checked against the tag when it was built.
           mv windows/*.zip release/HYDRA-Win-windows-x64.zip
           version="${GITHUB_REF_NAME#v}"
-          test -f "release/hydra_amr-$version-py3-none-any.whl"
-          test -f "release/hydra_amr-$version.tar.gz"
+          # Python shortens a beta's version in these names (1.5.0b0). It was
+          # checked against the tag when they were built.
+          test -f release/hydra_amr-*-py3-none-any.whl
+          test -f release/hydra_amr-*.tar.gz
+          # Not "latest", which the links to releases/latest follow.
+          beta=(); if [[ "$version" == *[a-z]* ]]; then beta=(--prerelease); fi
           (cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release create "$GITHUB_REF_NAME" release/* \
-            --title "Hydra $version" --notes-file packaging/RELEASE_NOTES.md
+            --title "Hydra $version" --notes-file packaging/RELEASE_NOTES.md "${beta[@]}"
