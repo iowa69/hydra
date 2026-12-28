@@ -160,6 +160,9 @@ def test_downloads_fall_back_to_windows_and_remember_what_works(tmp_path, monkey
 
 
 def test_an_unreachable_host_fails_fast_with_its_reason(tmp_path, monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
     def direct(url, dest, progress=None):
         try:
             raise urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
@@ -174,6 +177,8 @@ def test_an_unreachable_host_fails_fast_with_its_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(netfetch, "_via_windows", windows)
     monkeypatch.setattr(netfetch, "_route", {})
     monkeypatch.setattr(netfetch, "_dead", {})
+    # Each look at the clock is 20 s after the last: failures over a while, not one blip.
+    monkeypatch.setattr(netfetch, "time", SimpleNamespace(monotonic=count(1000, 20).__next__))
     for i in range(netfetch.DEAD_AFTER):
         with pytest.raises(HydraError, match="could not be resolved"):
             netfetch.fetch_once(f"https://pubmlst.example/f{i}", tmp_path / "x", _first=direct)
