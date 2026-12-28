@@ -6,7 +6,7 @@ import pytest
 from openpyxl import load_workbook
 
 from hydra_amr.config import Thresholds
-from hydra_win import calls, cli, core, excel
+from hydra_win import calls, core, excel
 from test_excel import _hit, _result, _table
 
 

@@ -13,6 +13,8 @@ import pytest
 
 pytest.importorskip("pandas")
 
+import pandas as pd  # noqa: E402
+
 from hydra_amr.report import html  # noqa: E402
 from hydra_amr.report.tables import _coverage_glyph  # noqa: E402
 
@@ -85,7 +87,21 @@ def test_clustering_survives_a_cohort_with_two_empty_samples():
     ordered = html._order_axes(frame)
 
     assert sorted(ordered.index) == sorted(frame.index)
-    assert "nan_to_num" in html.__dict__ or True  # behaviour, asserted below
     # The two identically empty samples must end up adjacent: distance 0.
     positions = {name: i for i, name in enumerate(ordered.index)}
     assert abs(positions["empty1"] - positions["empty2"]) == 1
+
+
+def test_the_heatmap_is_really_clustered(caplog):
+    """The fallback hides any error, so assert the clustering itself.
+
+    A missing numpy import once made every report fall back to ordering by
+    prevalence, and the test above still passed.
+    """
+    pytest.importorskip("scipy")
+    frame = pd.DataFrame([[1, 0, 1, 0], [0, 1, 0, 1], [1, 0, 1, 0], [0, 1, 0, 1]],
+                         index=list("abcd"), columns=list("wxyz"))
+    with caplog.at_level("DEBUG", logger="hydra"):
+        rows = "".join(html._order_axes(frame).index)
+    assert "clustering unavailable" not in caplog.text
+    assert rows in ("acbd", "bdac", "cabd", "dbac", "acdb", "bdca", "cadb", "dbca"), rows

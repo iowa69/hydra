@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
+import numpy as np
 import pandas as pd
 
 from .. import __author__, __organisation__, __version__
