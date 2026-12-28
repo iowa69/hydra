@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import random
 
+import pytest
+
 from hydra_amr.engines.blast import Hsp
 from hydra_amr.engines.lesions import (CODE, describe_disruption, describe_dna,
                                        describe_mutations, describe_protein,
@@ -497,6 +499,7 @@ def test_read_variant_base_change_comes_from_the_reference_gene():
 
 
 def test_mutation_table_and_long_table_carry_the_detail():
+    pytest.importorskip("pandas")  # not in the Windows build, which has no text reports
     from hydra_amr.records import HIT_COLUMNS, MutationDetail, SampleResult
     from hydra_amr.report.tables import long_table, mutation_table
 
