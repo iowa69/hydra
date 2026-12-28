@@ -151,8 +151,8 @@ FIRST_LAUNCH = tuple(r.name for r in ROUTES if r.route == "first launch")
 ALL = BUNDLED + FIRST_LAUNCH
 
 #: Gene-screening databases, in the order the Pivot sheet shows them. This is
-#: upstream's ``-d all`` minus vfdb_full (not fetchable upstream, redundant with
-#: the VFDB core set and the slowest search by far).
+#: upstream's ``-d all`` minus vfdb_full (predicted genes on top of the VFDB core
+#: set, and the slowest search by far).
 SCREEN = ("ncbi", "protein", "card", "resfinder", "argannot", "megares",
           "vfdb", "ecoli_vf", "plasmidfinder", "ecoh")
 

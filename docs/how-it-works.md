@@ -326,8 +326,9 @@ like `C:\Users\Jörg Müller\Downloads`.
 * **Reads aren't analysed.** There's no FASTQ input and no heteroresistance or
   allele-fraction analysis: upstream's read mode needs minimap2, samtools and pysam, and
   none of them runs natively on Windows. Use upstream Hydra on Linux or macOS for reads.
-* **`vfdb_full` isn't used.** Upstream can't download it automatically, it overlaps with
-  the core VFDB set, and it's by far the slowest search.
+* **`vfdb_full` isn't used by the Windows application.** It adds predicted genes to the
+  core VFDB set and is by far the slowest search. The `hydra` command can use it:
+  `hydra db download vfdb_full`, then `-d vfdb_full`.
 * CARD needs an internet connection on the first launch, or a copy imported from
   another PC. So do the *spa* type, the *H. influenzae* capsule and the
   *Shigella*/EIEC cluster call (see [Organism typing data](databases.md#organism-typing-data)).

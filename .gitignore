@@ -17,4 +17,5 @@ dist/
 *.fna
 *.fas
 *.gz
+!src/hydra_amr/data/vfdb/*.gz
 *.log

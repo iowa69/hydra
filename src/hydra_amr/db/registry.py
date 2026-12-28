@@ -138,7 +138,8 @@ _register(DbSpec(
     element_type=VIRULENCE, conda_env_hint=("abricate",), conda_rel_path="db/vfdb_full",
     url="http://www.mgc.ac.cn/VFs/download.htm",
     citation="Liu et al. 2022, Nucleic Acids Res 50:D912",
-    notes="Large (~70 MB); use when broad virulence screening is required.",
+    notes="Known and predicted genes, seven times the core set and much slower to search; "
+          "for broad virulence screening.",
 ))
 _register(DbSpec(
     name="ecoli_vf", kind="nucl", title="Escherichia coli virulence factors",

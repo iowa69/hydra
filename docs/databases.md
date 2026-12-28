@@ -16,7 +16,7 @@ on your PC. The organism typing data follows the same rule and is listed in
 | SCCmecFinder | in the zip | Apache-2.0 | Kaya et al. 2018, mSphere 3:e00612-17 |
 | Kleborate typing loci and species sketches (v3.2.4) | in the zip | GPL-3.0 | Lam et al. 2021, Nat Commun 12:4188; Ondov et al. 2016, Genome Biol 17:132 |
 | HYDRA-Win clinical species sketch (498 genomes, 60 species) | in the zip, next to Kleborate's in `db\sketch\species` | Public domain (NCBI RefSeq); every genome and its NCBI checks in `clinical_species_sources.tsv` | O'Leary et al. 2016, Nucleic Acids Res 44:D733; Ondov et al. 2016, Genome Biol 17:132 |
-| VFDB (core) | in the zip, from VFDB (`VFDB_setA_nt.fas.gz`) | The source states no licence | Liu et al. 2022, Nucleic Acids Res 50:D912 |
+| VFDB (core) | in the zip; the copy of 2026-12-25 kept in this repository (`VFDB_setA_nt.fas.gz`), because VFDB's site refuses automated downloads | The source states no licence | Liu et al. 2022, Nucleic Acids Res 50:D912 |
 | ARG-ANNOT | in the zip, from abricate's repository (pinned commit) | The source states no licence | Gupta et al. 2014, Antimicrob Agents Chemother 58:212 |
 | MEGARes | in the zip, from abricate's repository (pinned commit) | The source states no licence | Bonin et al. 2023, Nucleic Acids Res 51:D744 |
 | *E. coli* VF | in the zip, from abricate's repository (pinned commit) | The source states no licence | [phac-nml/ecoli_vf](https://github.com/phac-nml/ecoli_vf) |

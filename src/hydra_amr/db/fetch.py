@@ -27,6 +27,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
+from ..config import BUNDLED_DATA
 from ..seqio import read_fasta, write_fasta
 from ..utils import LOG, HydraError
 from .registry import PUBMLST_ACKNOWLEDGEMENT, PUBMLST_TERMS
@@ -286,32 +287,58 @@ def stage_sccmec(work: Path, progress=None) -> Path:
 
 
 # ----------------------------------------------------------------------- VFDB
-VFDB_HEADER = re.compile(r"^(?P<id>\S+?)\((?:gb\|)?(?P<acc>[^)]+)\)\s+\((?P<gene>[^)]+)\)\s+"
+#: VFDB's two nucleotide sets, shipped with Hydra: the site answers automated
+#: downloads with a security-check page, so nothing can fetch them unattended.
+#: To refresh them, save both files from the download page in a browser over
+#: these and set the date to the one inside the archives.
+VFDB_DATA = BUNDLED_DATA / "vfdb"
+VFDB_DATE = "2026-12-25"
+
+#: ``VFGnnn(gb|ACC) (gene) product [factor (VFnnn) - category (VFCnnn)] [organism]``.
+#: The accession is optional: 120 records of the core set have none.
+VFDB_HEADER = re.compile(r"^(?P<id>[^\s(]+)(?:\((?:gb\|)?(?P<acc>[^)]+)\))?\s+\((?P<gene>.+?)\)\s+"
                          r"(?P<product>.*?)(?:\s+\[[^\]]*\])*$")
+VFDB_FACTOR = re.compile(r"\[(?P<factor>[^\[\]]*\(VF\d+\) - [^\[\]]*?) \(VFC\d+\)\]")
+
+
+def _stage_vfdb(filename: str, title: str, work: Path) -> Path:
+    plain = work / "vfdb.fas"
+    # The labels are Latin-1; a few hold a no-break space.
+    with gzip.open(VFDB_DATA / filename, "rt", encoding="latin-1") as src, \
+            open(plain, "w", encoding="utf-8") as dst:
+        for line in src:
+            dst.write(line.replace("\xa0", " "))
+    records = [(vfdb_header(header), seq) for header, seq in read_fasta(plain)]
+    staged = _write_sequences(records, work)
+    (staged / "version.txt").write_text(f"{title} of {VFDB_DATE}\n", encoding="utf-8")
+    return staged
 
 
 def stage_vfdb(work: Path, progress=None) -> Path:
-    """VFDB core set; headers are ``VFGnnn(gb|ACC) (gene) product [class] [organism]``."""
-    archive = _get("http://www.mgc.ac.cn/VFs/Down/VFDB_setA_nt.fas.gz",
-                   work / "vfdb.fas.gz", progress)
-    plain = work / "vfdb.fas"
-    with gzip.open(archive, "rb") as src, open(plain, "wb") as dst:
-        shutil.copyfileobj(src, dst)
-    records = [(vfdb_header(header), seq) for header, seq in read_fasta(plain)]
-    return _write_sequences(records, work)
+    """VFDB's core set (experimentally verified factors), from the shipped copy."""
+    return _stage_vfdb("VFDB_setA_nt.fas.gz", "core set (setA)", work)
+
+
+def stage_vfdb_full(work: Path, progress=None) -> Path:
+    """VFDB's full set (known and predicted factors), from the shipped copy."""
+    return _stage_vfdb("VFDB_setB_nt.fas.gz", "full set (setB)", work)
 
 
 def vfdb_header(header: str) -> str:
-    """``VFGnnn(gb|ACC) (gene) product [class] [organism]`` -> the ``~~~`` convention.
+    """One VFDB label -> the ``~~~`` convention.
 
-    VFDB reuses the accession as the gene symbol when no symbol is known, so a
-    record named after its accession is upstream's own labelling, not a parse
-    failure.
+    The virulence factor and its category stay with the product. VFDB reuses the
+    accession as the gene symbol when no symbol is known, so a record named after
+    its accession is upstream's own labelling, not a parse failure.
     """
     match = VFDB_HEADER.match(header)
     if not match:
         return f"vfdb~~~{header.split()[0]}~~~~~~{header}"
-    return f"vfdb~~~{match['gene']}~~~{match['acc']}~~~{match['product'].strip()}"
+    product = match["product"].strip()
+    factor = VFDB_FACTOR.search(header)
+    if factor:
+        product += f" [{' '.join(factor['factor'].split())}]"
+    return f"vfdb~~~{match['gene']}~~~{match['acc'] or match['id']}~~~{product}"
 
 
 # -------------------------------------------------------------------- PubMLST
@@ -664,6 +691,7 @@ FETCHERS: dict[str, Callable[..., Path]] = {
     "plasmidfinder": stage_plasmidfinder,
     "sccmec": stage_sccmec,
     "vfdb": stage_vfdb,
+    "vfdb_full": stage_vfdb_full,
     "pubmlst": stage_pubmlst,
     "lineage": stage_lineage,
     "species": stage_species,
