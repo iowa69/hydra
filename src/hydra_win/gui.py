@@ -8,6 +8,8 @@ progress and opens the results.
 from __future__ import annotations
 
 import argparse
+import gc
+import itertools
 import json
 import logging
 import os
@@ -18,6 +20,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
@@ -282,6 +285,8 @@ class App:
         self.busy = False
         self.quiet = False  # smoke test: no modal dialogs
         self.last_output: Path | None = None
+        self.closing = False
+        self.run_thread: threading.Thread | None = None
         self.dnd_enabled = False
         self.settings = core.Settings()
         self.settings_dialog: SettingsDialog | None = None
@@ -291,7 +296,7 @@ class App:
         self.notice_text = ""
         #: Per-file state from the current/last run, keyed by normalised path.
         self.row_state: dict[str, dict] = {}
-        self.iid_by_name: dict[str, str] = {}
+        self.iid_by_key: dict[str, str] = {}
         self.images: dict[str, tk.PhotoImage] = {}
 
         self.fonts = apply_theme(root)
@@ -305,6 +310,8 @@ class App:
         LOG.setLevel(logging.DEBUG)
         LOG.propagate = False
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # Tk prints these to stderr, which the windowed .exe does not have.
+        root.report_callback_exception = self._callback_failed
         root.after(100, self._poll)
         if check_db:
             root.after(300, self.check_databases)
@@ -555,6 +562,7 @@ class App:
         status.pack(side="left", fill="x", expand=True, padx=(gap * 2, 0))
         self.status = ttk.Label(status, text="Ready", anchor="w")
         self.status.pack(side="top", fill="x")
+        _wrap(self.status, status)
         self.bar = ttk.Progressbar(status, mode="determinate", maximum=1000)
         self.bar.pack(side="top", fill="x", pady=(int(4 * self.scale), 0))
 
@@ -664,6 +672,7 @@ class App:
             return
         doomed = {int(iid[1:]) for iid in self.tree.selection()}
         self.files = [p for i, p in enumerate(self.files) if i not in doomed]
+        self.tree.selection_set(())  # row ids are positions: they now mean other files
         self._refresh()
 
     def clear(self) -> None:
@@ -697,20 +706,23 @@ class App:
         genomes = self.genomes()
         selection = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
-        self.iid_by_name.clear()
+        self.iid_by_key.clear()
         total = 0
         renamed = []
         for index, genome in enumerate(genomes):
             iid = f"g{index}"
-            self.iid_by_name[genome.name] = iid
+            key = self._key(genome.path)
+            self.iid_by_key[key] = iid
             try:
                 size = genome.path.stat().st_size
             except OSError:
                 size = 0
             total += size
-            state = self.row_state.get(self._key(genome.path), {})
-            if state.get("name") not in (None, genome.name):
+            state = self.row_state.get(key, {})
+            if state.get("planned") != genome.name:
                 state = {}  # the file's name changed since that run
+            else:  # the run may have written it under another name
+                genome = replace(genome, name=state["name"])
             shown = human_size(size)
             tags = [state.get("tag", "ready")]
             if genome.renamed:
@@ -917,20 +929,34 @@ class App:
         self.last_output = outdir
         genomes = self.genomes()
         cumulative = bool(self.cumulative_var.get()) and len(genomes) > 1
-        self.row_state = {self._key(g.path): {"name": g.name, "status": "Queued", "tag": "queued"}
+        self.row_state = {self._key(g.path): {"planned": g.name, "name": g.name,
+                                              "status": "Queued", "tag": "queued"}
                           for g in genomes}
         self._refresh()
         self.dismiss_notice()
         self.append_log(f"Starting analysis of {len(genomes)} genome(s) -> {outdir} "
                         f"({settings.summary()})")
-        self._start(self._run_worker, [g.path for g in genomes], outdir, cumulative, settings)
+        self._start(self._run_worker, genomes, outdir, cumulative, settings)
 
-    def _run_worker(self, files, outdir, cumulative, settings) -> None:
+    def _run_news(self, *event) -> None:
+        """Queue news from the run, or end the run if the window is closing.
+
+        SystemExit passes the engine's 'except Exception' and still runs its
+        clean-up, so the scratch folder does not stay behind.
+        """
+        if self.closing:
+            raise SystemExit
+        self.events.put(event)
+
+    def _run_worker(self, genomes, outdir, cumulative, settings) -> None:
+        self.run_thread = threading.current_thread()
         try:
-            result = core.analyse(files, outdir, cumulative=cumulative, settings=settings,
-                                  progress=lambda f, m: self.events.put(("progress", f, m)),
-                                  on_genome=lambda e: self.events.put(("genome", e)))
+            result = core.analyse(genomes, outdir, cumulative=cumulative, settings=settings,
+                                  progress=lambda f, m: self._run_news("progress", f, m),
+                                  on_genome=lambda e: self._run_news("genome", e))
             self.events.put(("run_done", result))
+        except SystemExit:
+            pass  # the window is closing
         except Exception as exc:  # noqa: BLE001 - shown to the user, never swallowed
             LOG.exception("analysis failed")
             self.events.put(("run_failed", str(exc)))
@@ -943,17 +969,19 @@ class App:
                 self._handle(event)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        finally:  # an event that fails must not end the updates
+            self.root.after(100, self._poll)
 
     def _set_row(self, genome: core.Genome, **state) -> None:
         key = self._key(genome.path)
-        current = self.row_state.setdefault(key, {"name": genome.name})
-        current.update(state)
-        iid = self.iid_by_name.get(genome.name)
+        current = self.row_state.setdefault(key, {"planned": genome.name})
+        current.update(state, name=genome.name)
+        iid = self.iid_by_key.get(key)
         if iid is None or not self.tree.exists(iid):
             return
         head = current.get("headline") or {}
         values = list(self.tree.item(iid, "values"))
+        values[0] = genome.name
         values[3] = current.get("status", "")
         values[4:9] = [head.get("species", ""), head.get("mlst", ""),
                        head.get("typing", ""), head.get("amr", ""),
@@ -986,7 +1014,9 @@ class App:
                 self._set_row(e.genome, status=f"Running {pct}%" if pct else "Running",
                               tag="running")
             elif e.status == "done":
-                self._set_row(e.genome, status="Done", tag="done",
+                saved = not e.workbook_error
+                self._set_row(e.genome, status="Done" if saved else "Not saved",
+                              tag="done" if saved else "failed",
                               headline=excel.headline(e.result, self.missing_dbs),
                               workbook=e.workbook)
             elif e.status == "failed":
@@ -1015,16 +1045,26 @@ class App:
             self.bar["value"] = 1000
             n, bad = len(result.genomes), len(result.failed)
             books = len(result.workbooks) + (1 if result.cumulative else 0)
-            text = (f"Finished: {n - bad} of {n} genome{'s' if n != 1 else ''} analysed, "
-                    f"{books} workbook{'s' if books != 1 else ''} in {result.outdir}")
+            # What went wrong comes before the path, which can fill the line.
+            text = [f"Finished: {n - bad} of {n} genome{'s' if n != 1 else ''} analysed"]
             if bad:
-                text += f". {bad} failed: see the log"
+                text.append(f"{bad} failed: see the log")
+            unsaved = [f"{name}: {why}" for name, why in result.workbook_errors.items()]
+            if unsaved:
+                text.append(f"{len(unsaved)} workbook{'s' if len(unsaved) != 1 else ''} not saved")
             if result.cumulative_error:
-                text += f". {result.cumulative_error}"
+                text.append(result.cumulative_error)
+                unsaved.append(result.cumulative_error)
             if result.missing_analyses:
-                text += ". Not performed: " + "; ".join(
-                    SHORT_MISSING.get(n, n) for n in result.missing_analyses)
-            self.status.configure(text=text)
+                text.append("Not performed: " + "; ".join(
+                    SHORT_MISSING.get(n, n) for n in result.missing_analyses))
+            text.append(f"{books} workbook{'s' if books != 1 else ''} in {result.outdir}")
+            self.status.configure(text=". ".join(text))
+            if unsaved:
+                more = [f"and {len(unsaved) - 4} more: see the log"] if len(unsaved) > 4 else []
+                self.show_notice("\n".join(unsaved[:4] + more))
+            if any(state["name"] != state["planned"] for state in self.row_state.values()):
+                self._refresh()  # explains the new names under the table
             self.open_button.configure(state="normal")
             if bad == n:
                 self._error("No genome could be analysed. The log explains why.")
@@ -1037,6 +1077,10 @@ class App:
             self._refresh()
             self.status.configure(text="Analysis failed: see the log")
             self._error(f"The analysis failed:\n\n{event[1]}")
+
+    def _callback_failed(self, kind, exc, trace) -> None:
+        LOG.error("Something went wrong in the window: %s", exc or kind.__name__,
+                  exc_info=(kind, exc, trace))
 
     def _error(self, text: str) -> None:
         self.append_log(text.replace("\n\n", " ").replace("\n", " "))
@@ -1061,18 +1105,47 @@ class App:
         index = int(iid[1:])
         if index < len(self.files):
             workbook = self.row_state.get(self._key(self.files[index]), {}).get("workbook")
-            if workbook and Path(workbook).exists():
-                open_path(Path(workbook))
+            if workbook:
+                self._open(Path(workbook))
 
     def open_results(self) -> None:
         if self.last_output:
-            open_path(self.last_output)
+            self._open(self.last_output)
+
+    def _open(self, path: Path) -> None:
+        if not os.path.exists(path):
+            self._error(f"Cannot open {path}:\nit was moved or deleted, or its drive is not "
+                        "connected.")
+            return
+        try:
+            open_path(path)
+        except OSError as exc:
+            self._error(f"Cannot open {path}:\n{exc.strerror or exc}")
+
+    def _stop_run(self) -> None:
+        """End the BLAST+ search and let the run delete its scratch folder.
+
+        The engine starts BLAST+ with subprocess.run, which hands out no
+        reference, so the live Popen objects are looked up (one without a pid
+        is still being started: it is there the next time round).
+        """
+        deadline = time.monotonic() + 5
+        while self.run_thread.is_alive() and time.monotonic() < deadline:
+            for item in gc.get_objects():
+                if type(item) is subprocess.Popen and getattr(item, "pid", None) \
+                        and item.returncode is None and "blast" in Path(item.args[0]).stem:
+                    item.kill()
+            self.run_thread.join(0.2)
 
     def on_close(self) -> None:
         if self.busy and not messagebox.askyesno(
                 APP_NAME, "An analysis or download is still running. Quit anyway?",
                 parent=self.root):
             return
+        self.closing = True
+        if self.run_thread is not None and self.run_thread.is_alive():
+            self.root.withdraw()
+            self._stop_run()
         self.root.destroy()
 
 
@@ -1744,6 +1817,17 @@ def _drive(app: App, steps, shots: Path | None, on_done) -> None:
     root.after(200, advance)
 
 
+def _add_arguments(app: App, argv: list[str]) -> None:
+    """Add the files dropped on the program's icon, or named without --cli."""
+    paths = list(itertools.takewhile(lambda arg: not arg.startswith("-"), argv))
+    if paths:
+        app.add_paths(paths)
+    if ignored := argv[len(paths):]:
+        text = f"Ignored: {' '.join(ignored)}. Options only work together with --cli."
+        app.append_log(text)
+        app.show_notice(f"{app.notice_text} {text}".strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(argv or [])
     _dpi_aware()
@@ -1763,5 +1847,7 @@ def main(argv: list[str] | None = None) -> int:
             root.destroy()
 
         _drive(app, _smoke(app, opts, report), opts.shots, finish)
+    else:
+        _add_arguments(app, argv)
     root.mainloop()
     return 0
