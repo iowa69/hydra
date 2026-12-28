@@ -274,6 +274,8 @@ def _seed(bundled: Path, db_root: Path) -> None:
             for route in databases.ORGANISM_ROUTES:
                 _seed_organism(bundled, home, route, built, work)
             _copy_notices(bundled, db_root)
+            if set(home.installed()) - set(in_zip):  # what was downloaded on this PC
+                databases._refresh_notice(home)
             _record(home, {}, seeded=max(seeded, built))
         except OSError as exc:
             # copytree collects one (source, target, reason) per file.

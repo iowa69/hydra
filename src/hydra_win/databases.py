@@ -647,7 +647,7 @@ def _refresh_notice(store: DatabaseStore) -> None:
     if (store.root / "DATABASES.txt").is_file():
         try:
             write_notice(store.root)
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 - a text file must not stop a start or a download
             LOG.warning("could not update DATABASES.txt: %s", exc)
 
 

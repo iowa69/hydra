@@ -82,11 +82,14 @@ def read(path: Path) -> str:
 
 def assert_same(bundled: Path, home: Path) -> None:
     """Every database of the zip is in the home, complete and recorded as it was."""
+    entries, in_zip = DatabaseStore(home).installed(), DatabaseStore(bundled).installed()
+    differ = {bundled / "manifest.json"}
+    if set(entries) - set(in_zip):  # it also names what was downloaded on this PC
+        differ.add(bundled / "DATABASES.txt")
     for path in bundled.rglob("*"):
-        if path.is_file() and path != bundled / "manifest.json":
+        if path.is_file() and path not in differ:
             assert read(home / path.relative_to(bundled)) == read(path)
-    entries = DatabaseStore(home).installed()
-    for name, entry in DatabaseStore(bundled).installed().items():
+    for name, entry in in_zip.items():
         assert entries[name] == entry
     assert not (home / ".seeding").exists()
 
@@ -305,3 +308,15 @@ def test_the_application_folder_as_home_is_left_alone(app, monkeypatch, tmp_path
     monkeypatch.setenv("HYDRA_WIN_HOME", str(tmp_path / "app"))
     assert runtime.prepare().db_root == bundled
     assert read(bundled / "manifest.json") == before and not (bundled / ".seeding.lock").exists()
+
+
+def test_the_notice_names_the_users_own_databases_after_an_upgrade(app):
+    bundled, home = app
+    make_zip(bundled, "old", OLD)
+    start_again()
+    write(home / "nucl" / "card" / "sequences.fna", ">card\n")
+    record(home, "card", LATER, kind="nucl", path="nucl/card", version="CARD 4.0.1")
+    shutil.rmtree(bundled)
+    make_zip(bundled, "new", NEW)
+    start_again()
+    assert "CARD 4.0.1" in read(home / "DATABASES.txt")
