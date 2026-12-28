@@ -1254,7 +1254,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     missing = [name for name in databases.ALL if not store.is_installed(name)]
     if missing:
         LOG.warning("databases not available for this run: %s%s", ", ".join(missing),
-                    "" if not failures else " (download failed; they are retried next run)")
+                    "" if not failures else " (not downloaded: see above)")
         for name, impact in databases.missing_analyses(store).items():
             LOG.warning("not performed (%s missing): %s", name, impact)
     LOG.info("screening against: %s", ", ".join(used))
