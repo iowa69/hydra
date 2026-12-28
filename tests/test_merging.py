@@ -109,6 +109,38 @@ def test_an_old_install_has_its_protein_lengths_repaired(tmp_path, monkeypatch):
     assert store.repair_protein_lengths() == 0
 
 
+def test_the_repair_finds_the_store_where_the_manifest_says_it_is(tmp_path, monkeypatch):
+    """Stores have been written to prot/protein since the database was renamed.
+
+    The repair looked only in prot/amrfinderplus, so it never ran for them.
+    A reference can also end in two stops, and both have to go.
+    """
+    from hydra_amr.db import manager
+
+    root = tmp_path / "db"
+    prot = root / "prot" / "protein"
+    prot.mkdir(parents=True)
+    (prot / "AMRProt.fa").write_text(
+        f">afp_000000\n{'M' * 399}*\n>afp_000001\n{'M' * 100}**\n", encoding="utf-8")
+    columns = ("seqid", "gene", "accession", "product", "class", "subclass", "element_type",
+               "element_subtype", "fam_id", "reportable", "fusion_part", "fusion_total",
+               "length", "part_of_gene")
+    rows = ["\t".join(["afp_000000"] + ["x"] * 11 + ["400", ""]),
+            "\t".join(["afp_000001"] + ["x"] * 11 + ["102", ""])]
+    (prot / "meta.tsv").write_text("\n".join(["\t".join(columns), *rows]) + "\n",
+                                   encoding="utf-8")
+    monkeypatch.setattr(manager, "makeblastdb", lambda *a, **k: None)
+    store = manager.DatabaseStore(root)
+    store.record("protein", kind="prot", path=str(Path("prot") / "protein"))
+
+    assert store.protein_lengths_are_stale()
+    assert store.repair_protein_lengths() == 2
+    meta = store.load_meta(prot / "meta.tsv")
+    assert (meta["afp_000000"]["length"], meta["afp_000001"]["length"]) == ("399", "100")
+    assert not store.protein_lengths_are_stale()
+    assert store.repair_protein_lengths() == 0
+
+
 def test_every_vendored_patch_is_recorded_and_every_record_is_real():
     """The marker in the code and the entry in docs/engine-changes.txt must agree.
 

@@ -114,8 +114,9 @@ number; "upstream" below means Hydra 1.4.0, commit 75ecbe8.
                 AMRFinderPlus reads COMPLETE. It is also the whole of the
                 documented tet(M) 78.4-vs-78.6 disagreement and part of catB3's.
                 _lof_reference_fasta already stripped it for the same reason.
-                NOTE: an existing install keeps the old meta.tsv until the
-                protein database is downloaded again.
+                NOTE: an existing install keeps the old lengths. The Windows
+                application repairs them when it starts a run; the hydra command
+                says so and leaves the change to "hydra db update protein".
 
 9. typing/lineage.py  - a genus with no published virulence rule is reported as
                       not scored, instead of being scored on how many of

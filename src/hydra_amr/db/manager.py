@@ -291,6 +291,20 @@ class DatabaseStore:
                     databases[new] = databases.pop(old)
         return self._manifest
 
+    def _protein_dir(self) -> Path:
+        """Where the protein store is: the recorded path, else the folder name
+        used before the database was renamed."""
+        entry = self.manifest()["databases"].get("protein") or {}
+        return self.root / (entry.get("path") or Path("prot") / "amrfinderplus")
+
+    def protein_lengths_are_stale(self) -> bool:
+        """Whether the installed protein lengths still count the stop codon."""
+        prot_dir = self._protein_dir()
+        fasta = prot_dir / "AMRProt.fa"
+        if not fasta.exists() or not (prot_dir / "meta.tsv").exists():
+            return False
+        return any(seq.endswith("*") for _header, seq in read_fasta(fasta))
+
     def repair_protein_lengths(self) -> int:
         """Fix an installed protein store built before PATCH 8. Returns rows fixed.
 
@@ -306,15 +320,11 @@ class DatabaseStore:
         exactly the stale case, and stripping them locally restores agreement.
         The BLAST database is rebuilt from the corrected FASTA.
         """
-        prot_dir = self.root / "prot" / "amrfinderplus"
+        prot_dir = self._protein_dir()
         fasta, meta_path = prot_dir / "AMRProt.fa", prot_dir / "meta.tsv"
-        if not fasta.exists() or not meta_path.exists():
-            return 0
-        records = [(header, seq) for header, seq in read_fasta(fasta)]
-        if not any(seq.endswith("*") for _h, seq in records):
-            return 0      # already stripped: either new, or repaired before
-        fixed = [(header, seq[:-1] if seq.endswith("*") else seq)
-                 for header, seq in records]
+        if not self.protein_lengths_are_stale():
+            return 0      # not installed, or already stripped
+        fixed = [(header, seq.rstrip("*")) for header, seq in read_fasta(fasta)]
         lengths = {header.split()[0]: len(seq) for header, seq in fixed}
         meta = self.load_meta(meta_path)
         changed = 0
@@ -710,8 +720,8 @@ class DatabaseStore:
             # COMPLETE. _lof_reference_fasta already strips it for the same
             # reason. The isolate's own stop then falls outside the alignment,
             # which leaves the internal-stop test untouched.
-            if seq.endswith("*"):
-                seq = seq[:-1]
+            # A few references end in two; none of them belongs to the protein.
+            seq = seq.rstrip("*")
             info = parse_amrprot_header(header)
             seqid = f"afp_{i:06d}"
             famrow = fam.get(info["fam_id"], {})
