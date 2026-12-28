@@ -411,6 +411,8 @@ def adopt(store: DatabaseStore, names, sources,
                 _record_copy(store, name, entry)
             LOG.info("reused %s from %s (downloaded by an earlier version)", name, root)
             adopted.append(name)
+    if adopted:
+        _refresh_notice(store)
     return adopted
 
 
@@ -588,6 +590,7 @@ def install(store: DatabaseStore, names: list[str], progress: ProgressFn | None 
         progress(1.0, "Databases ready" if not errors else
                  f"{len(errors)} database(s) could not be downloaded")
     shutil.rmtree(store.root / ".download", ignore_errors=True)
+    _refresh_notice(store)
     return errors
 
 
@@ -639,9 +642,19 @@ def build_bundle(db_root: Path, names: tuple[str, ...] = BUNDLED) -> Path:
     return db_root
 
 
+def _refresh_notice(store: DatabaseStore) -> None:
+    """Add what was downloaded or imported to the DATABASES.txt the zip brought."""
+    if (store.root / "DATABASES.txt").is_file():
+        try:
+            write_notice(store.root)
+        except OSError as exc:
+            LOG.warning("could not update DATABASES.txt: %s", exc)
+
+
 def write_notice(db_root: Path, kleborate_source: str = "") -> None:
     store = DatabaseStore(db_root)
     installed = store.installed()
+    kleborate_source = kleborate_source or installed.get("lineage", {}).get("source", "")
     lines = [
         "HYDRA-Win reference databases",
         "=============================",
@@ -870,12 +883,30 @@ DOWNLOAD_FILES = {
 }
 
 
+def _is_data(path: Path) -> bool:
+    """Whether a file of a download set holds what it should, and not the page a
+    web filter sent in its place, with the status of a successful download."""
+    if not _has_data(path):
+        return False
+    if path.suffix == ".json":
+        try:
+            table = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return False
+        return isinstance(table, dict) and any(isinstance(v, dict) for v in table.values())
+    with open(path, "rb") as handle:
+        start = handle.read(4096).lstrip()
+    if path.suffix == ".txt":  # Ridom's table: t001,26-30-17-34-17-20-17-12-17-16
+        return re.search(rb"^t\d+,\d", start, re.MULTILINE) is not None
+    return start.startswith(b">")
+
+
 def _missing_sets(store: DatabaseStore, key: str) -> list[str]:
-    """The typing sets of module *key* that are absent or only partly there."""
+    """The typing sets of module *key* that are absent, partly there or not data."""
     entry, root = organisms.get(key), organism_root(store)
     return [db.name for db in entry.databases
             if not entry.files_for(db.name, root)
-            or not all(_has_data(entry.root(root) / path)
+            or not all(_is_data(entry.root(root) / path)
                        for path in DOWNLOAD_FILES.get(db.name, ()))]
 
 
@@ -916,9 +947,59 @@ def organism_missing(store: DatabaseStore) -> list[str]:
     return [route.key for route in ORGANISM_ROUTES if _missing_sets(store, route.key)]
 
 
+def _remove_remains(store: DatabaseStore, key: str) -> bool:
+    """Delete what is there of the sets that are not whole: fetch() would keep it,
+    and a run would type with it. True when some of it was not data."""
+    entry, root = organisms.get(key), organism_root(store)
+    not_data = False
+    for name in _missing_sets(store, key):
+        files = [entry.root(root) / path for path in DOWNLOAD_FILES.get(name, ())]
+        not_data |= any(_has_data(path) and not _is_data(path) for path in files)
+        for path in entry.files_for(name, root):
+            path.unlink()
+    return not_data
+
+
+def _fetch_missing(store: DatabaseStore, key: str) -> None:
+    """Download the typing sets module *key* lacks, and check that they are data."""
+    from .netfetch import DownloadError  # noqa: PLC0415
+
+    entry, root = organisms.get(key), organism_root(store)
+    lacks = _missing_sets(store, key)
+    _remove_remains(store, key)
+    if lacks:
+        # With its completion stamp there, fetch() would do nothing.
+        for stamp in entry.stamp_files(root):
+            stamp.unlink()
+    failure: Exception | None = None
+    try:
+        if lacks == ["cap"]:
+            # This module's fetch() does not look at what is there: it would ask
+            # two more servers for what the zip has brought.
+            entry.module._fetch_cap(entry.root(root))
+        else:
+            entry.fetch(root)
+    except Exception as exc:  # noqa: BLE001 - raised below, if anything is missing
+        failure = exc
+    left = _missing_sets(store, key)
+    if not left:
+        if failure:
+            LOG.warning("%s typing data is complete; asking again for what the zip holds "
+                        "failed: %s", entry.title, failure)
+        return
+    # The capsule set is written once its genes have been read from the downloads,
+    # which are not kept: if they all arrived and nothing was written, they had none.
+    no_genes = ("cap" in left and not entry.files_for("cap", root)
+                and isinstance(failure, HydraError) and not isinstance(failure, DownloadError))
+    if _remove_remains(store, key) or no_genes:
+        raise HydraError("a web page arrived instead of the data; a web filter on this "
+                         "network probably blocks the site")
+    raise failure or HydraError(f"nothing arrived for {', '.join(left)}")
+
+
 def install_organisms(store: DatabaseStore, keys: list[str],
                       progress: ProgressFn | None = None) -> dict[str, str]:
-    """Run each module's own fetch() on the user's machine. Returns failures."""
+    """Fetch what each module lacks on the user's machine. Returns failures."""
     from . import netfetch  # noqa: PLC0415
 
     netfetch.install()
@@ -934,14 +1015,16 @@ def install_organisms(store: DatabaseStore, keys: list[str],
                      f"({index + 1}/{len(ordered)})")
         started = time.time()
         try:
-            if _missing_sets(store, key):
-                # With its completion stamp there, fetch() would do nothing.
-                for stamp in entry.stamp_files(root):
-                    stamp.unlink()
-            # install_organism() runs the module's own fetch() and then records
-            # it in the manifest; fetching here as well would download the same
-            # files twice on a PC that has none of them yet.
-            store.install_organism(f"typing-{key}", force=True)
+            _fetch_missing(store, key)
+            # What store.install_organism() records after a fetch() of everything.
+            store.record(
+                f"typing-{key}", kind="organism", path=f"{organisms.DB_SUBDIR}/{key}",
+                version="; ".join(f"{db.name}: {db.version}" for db in entry.databases),
+                source="; ".join(f"{db.name}: {db.source}" for db in entry.databases),
+                licence=" | ".join(f"{db.name}: {db.licence}" for db in entry.databases),
+                redistribution=", ".join(f"{db.name}={db.redistribution}"
+                                         for db in entry.databases),
+                databases=[db.name for db in entry.databases], missing=[], sequences="-")
             record_outcome(store, f"typing-{key}", None)
             LOG.info("installed %s typing data in %.0fs", entry.title,
                      time.time() - started)
@@ -951,6 +1034,7 @@ def install_organisms(store: DatabaseStore, keys: list[str],
             errors[key] = describe_failure(exc)
             LOG.error("could not install %s typing data: %s", entry.title, errors[key])
             record_outcome(store, f"typing-{key}", errors[key])
+    _refresh_notice(store)
     return errors
 
 
@@ -1003,7 +1087,12 @@ def build_organism_bundle(db_root: Path) -> dict[str, int]:
 
 def organism_notice_lines(db_root: Path) -> list[str]:
     """The organism typing section of DATABASES.txt."""
-    root = organism_root(DatabaseStore(db_root))
+    store = DatabaseStore(db_root)
+    installed = store.installed()
+    # The manifest dates the gene databases, and only the typing data fetched on
+    # this PC. The rest of that data was fetched by the build, like those.
+    dates = [installed[name].get("installed", "") for name in BUNDLED if name in installed]
+    built = max((date[:10] for date in dates), key=[date[:10] for date in dates].count, default="")
     lines = [
         "",
         "Organism-specific typing data",
@@ -1027,9 +1116,14 @@ def organism_notice_lines(db_root: Path) -> list[str]:
         "issue at https://github.com/iowa69/hydra/issues and it will be moved to a",
         "first-launch download.",
         "",
+        "'fetched' is the day this copy was downloaded. A version 'as checked on' a day",
+        "is what the source held then, when the typing module was written.",
+        "",
     ]
     for route in ORGANISM_ROUTES:
         entry = organisms.get(route.key)
+        absent = _missing_sets(store, route.key)
+        here = installed.get(f"typing-{route.key}", {}).get("installed", "")
         lines.append(f"{entry.title} (typing-{route.key})")
         lines.append(f"{'':2s}bundled in the zip: {', '.join(route.bundled) or 'nothing'}")
         lines.append(f"{'':2s}downloaded at first launch: "
@@ -1043,7 +1137,10 @@ def organism_notice_lines(db_root: Path) -> list[str]:
         for db in entry.databases:
             where = "bundled" if db.name in route.bundled else "first launch"
             lines.append(f"{'':2s}- {db.name} [{where}]")
-            fields = [("source", db.source), ("version", db.version),
+            version = re.sub(r"\bretrieved (?=\d{4}-\d\d-\d\d)", "as checked on ", db.version)
+            fetched = here if db.name in route.download or not route.download and here else built
+            fields = [("source", db.source), ("version", version),
+                      *([("fetched", fetched[:10])] if fetched and db.name not in absent else []),
                       ("licence", db.licence),
                       ("the source states redistribution is", db.redistribution)]
             if db.notes:
@@ -1066,9 +1163,9 @@ def organism_notice_lines(db_root: Path) -> list[str]:
                 lines.append(f"{'':6s}{label + ':':<10s}{chunks[0]}")
                 for chunk in chunks[1:]:
                     lines.append(f"{'':16s}{chunk}")
-        installed = entry.missing_databases(root)
-        if installed:
-            lines.append(f"{'':2s}not present in this copy: {', '.join(installed)}")
+        lost = [name for name in absent if name in route.bundled]
+        if lost:
+            lines.append(f"{'':2s}not present in this copy: {', '.join(lost)}")
         lines.append("")
     return lines
 
