@@ -143,8 +143,10 @@ def test_an_error_alone_keeps_retry_available(app, store):
 
 
 def test_a_missing_part_at_the_end_of_the_list_is_in_view(app, store):
+    app.root.deiconify()    # on Windows, the windows of a hidden one are hidden too
     store.rows = [row(f"db{n}", f"Database {n}") for n in range(21)] + [saureus()]
     dialog = app.show_databases()
+    until(app, lambda: dialog.tree.winfo_viewable() and dialog.tree.winfo_height() > 100)
     until(app, lambda: dialog.tree.yview()[1] == 1.0)
     dialog.tree.yview_moveto(0)
     until(app, lambda: dialog.tree.yview()[0] == 0.0)
