@@ -7,6 +7,7 @@ arguments; neither has any analysis logic of its own.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import math
 import os
@@ -14,6 +15,8 @@ import re
 import shutil
 import threading
 import time
+import traceback
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -46,6 +49,8 @@ SPECIES_NOTE = ("Species: Mash distance to Kleborate's Enterobacterales sketch (
                 f"computed by {APP_NAME}'s built-in re-implementation of 'mash dist' because "
                 "Mash has no Windows build. A genome within neither (distance 0.05 or more) is "
                 "named from its MLST scheme.")
+NO_SPECIES_NOTE = ("Species: named from the MLST scheme only; the Mash sketches were not "
+                   "installed for this run.")
 READS_NOTE = (f"{APP_NAME} analyses assemblies (FASTA) only: reads (FASTQ) and "
               "heteroresistance analysis are not part of the Windows version.")
 
@@ -107,11 +112,18 @@ class Intake:
         n = len(self.unreadable)
         if n:
             them = "them" if n != 1 else "it"
-            parts.append(f"{n} file{'s' if n != 1 else ''} could not be read "
+            what = f"file{'s' if n != 1 else ''}"
+            if not all(is_fasta_name(p) or is_fastq_name(p) for p in self.unreadable):
+                what += f" or folder{'s' if n != 1 else ''}"
+            parts.append(f"{n} {what} could not be read "
                          f"({', '.join(p.name for p in self.unreadable[:3])}"
                          f"{', ...' if n > 3 else ''}). Check that you can open {them}, "
                          f"then add {them} again.")
         return " ".join(parts)
+
+
+#: Folders Windows keeps on every drive, which nobody means to add.
+_SYSTEM_FOLDERS = {"$recycle.bin", "system volume information"}
 
 
 def scan_inputs(paths: Iterable[Path | str]) -> Intake:
@@ -134,18 +146,18 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
             continue
         if is_dir:
             children = []
-            try:
-                for child in path.rglob("*"):
-                    children.append(child)
-            except OSError as exc:  # Python before 3.12, on a subfolder it cannot list
-                intake.unreadable.append(Path(exc.filename or path))
+
+            def skipped(exc: OSError, root=path) -> None:
+                intake.unreadable.append(Path(exc.filename or root))
+
+            # Only names are looked at here: on a network drive each question about a
+            # file takes a moment, and a folder can hold thousands of other files.
+            for folder, folders, names in os.walk(path, onerror=skipped):
+                folders[:] = [f for f in folders if f.lower() not in _SYSTEM_FOLDERS]
+                children += [Path(folder, name) for name in names
+                             if is_fasta_name(name) or is_fastq_name(name)]
             for child in sorted(children):
-                if is_fasta_name(child):
-                    bucket = intake.assemblies
-                elif is_fastq_name(child):
-                    bucket = intake.fastq
-                else:
-                    continue
+                bucket = intake.assemblies if is_fasta_name(child) else intake.fastq
                 try:
                     if child.is_file():
                         add(bucket, child)
@@ -196,12 +208,17 @@ def genome_name(path: Path | str) -> str:
         if name.lower().endswith(suffix):
             name = name[: -len(suffix)]
             break
+    return _safe_name(name)
+
+
+def _safe_name(name: str, end: str = "") -> str:
+    """*name*, then *end*, as a folder name Windows takes, of at most 100 characters."""
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
     if not name:
         name = "genome"
     if name.upper().split(".")[0] in _RESERVED:
         name = f"_{name}"
-    return name[:100].rstrip(" .")
+    return name[:100 - len(end)].rstrip(" .") + end
 
 
 @dataclass(frozen=True)
@@ -210,7 +227,7 @@ class Genome:
 
     name: str
     path: Path
-    #: The name derived from the file before de-duplication.
+    #: The name derived from the file name alone.
     base: str
 
     @property
@@ -218,24 +235,78 @@ class Genome:
         return self.name != self.base
 
 
-def plan_genomes(files: Sequence[Path | str], used: Iterable[str] = ()) -> list[Genome]:
-    """Name every assembly; a name already taken gets ``_2``, ``_3`` ...
+def _folders(path: Path) -> list[str]:
+    """The folders *path* is in, from the drive down."""
+    parts = Path(os.path.abspath(path)).parent.parts
+    return [name for part in parts if (name := part.strip(":/\\"))]
 
-    Names are compared case-insensitively because Windows folders are. *used* holds
-    more names that are taken, in lower case.
+
+def _depths(paths: Sequence[tuple[str, ...]]) -> list[int]:
+    """How many parts, counted from the end, tell each path from the others."""
+    ends = Counter(path[-n:] for path in set(paths) for n in range(1, len(path) + 1))
+    return [next(n for n in range(1, len(path) + 1) if ends[path[-n:]] == 1 or n == len(path))
+            for path in paths]
+
+
+def _folder_names(path: Path, base: str, depth: int = 1) -> list[str]:
+    """Names for *path* made of *depth* of its folders and *base*, then of one more, ..."""
+    folders = _folders(path)
+    return [_safe_name("_".join([*folders[-n:], base])) for n in range(depth, len(folders) + 1)]
+
+
+def _first_free(names: Sequence[str], free: Callable[[str], bool]) -> str:
+    """The first of *names* that is free; when none is, the first one with a number."""
+    numbered = (_safe_name(names[0], f"_{n}") for n in itertools.count(2))
+    return next(name for name in itertools.chain(names, numbered) if free(name))
+
+
+def _path_order(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def plan_genomes(files: Sequence[Path | str], used: Iterable[str] = ()) -> list[Genome]:
+    """Name every assembly after its file, and after its folder too where several files
+    have one name: S1/contigs.fasta and S2/contigs.fasta are S1_contigs and S2_contigs.
+
+    A name has as many folders as it takes to tell the files apart, and a number where
+    folders cannot, such as x.fasta and x.fna in one folder. The order of *files* does
+    not matter. Names are compared case-insensitively because Windows folders are.
+    *used* holds more names that are taken, in lower case.
     """
-    planned: list[Genome] = []
-    taken: set[str] = {*_TAKEN_BY_RUN, *used}
-    for path in files:
-        base = genome_name(path)
-        name = base
-        n = 2
-        while name.lower() in taken:
-            name = f"{base}_{n}"
-            n += 1
-        taken.add(name.lower())
-        planned.append(Genome(name=name, path=Path(path), base=base))
-    return planned
+    files = [Path(path) for path in files]
+    bases = [genome_name(path) for path in files]
+    keys = [tuple(part.lower() for part in (*_folders(path), base))
+            for path, base in zip(files, bases)]
+    depths = _depths(keys)
+    used = set(used)
+    taken = {*_TAKEN_BY_RUN, *used}
+    names: dict[int, str] = {}
+    first: dict[tuple, str] = {}  # of the files only a number tells apart, the first one's name
+
+    def name_file(i: int, options: Sequence[str]) -> None:
+        names[i] = _first_free(options, lambda name: name.lower() not in taken)
+        taken.add(names[i].lower())
+        first.setdefault(keys[i], names[i])
+
+    order = sorted(range(len(files)), key=lambda i: _path_order(files[i]))
+    for i in order:  # a file whose name is its own keeps it
+        if depths[i] == 1 and bases[i].lower() not in taken:
+            name_file(i, [bases[i]])
+    for i in order:
+        if i in names:
+            continue
+        options = [first.get(keys[i], bases[i])]  # for one that only a number tells apart
+        if keys[i] not in first and (depths[i] > 1 or bases[i].lower() in used):
+            options = _folder_names(files[i], bases[i], max(1, depths[i] - 1)) or options
+        name_file(i, options)
+    return [Genome(name=names[i], path=path, base=bases[i]) for i, path in enumerate(files)]
+
+
+def shown_files(files: Sequence[Path]) -> list[str]:
+    """The name of each file, with its folder where the name alone fits several."""
+    parts = [Path(os.path.abspath(path)).parts for path in files]
+    depths = _depths([tuple(part.lower() for part in path) for path in parts])
+    return [str(Path(*path[-depth:])) for path, depth in zip(parts, depths)]
 
 
 def name_genomes(files: Sequence[Path]) -> dict[str, Path]:
@@ -658,12 +729,17 @@ class Settings:
 
 # ----------------------------------------------------------------- progress
 class _BlastProgress:
-    """Turns the stream of BLAST calls into a progress fraction."""
+    """Turns the stream of BLAST calls into a progress fraction.
+
+    The protein search takes longer than the other *expected* calls together, so it
+    gets half of the span.
+    """
 
     def __init__(self, expected: int, progress: Callable[[float, str], None] | None,
                  start: float, stop: float):
         self.expected = max(1, expected)
         self.done = 0
+        self.running = 0  # the share of the call under way
         self.progress = progress
         self.start = start
         self.stop = stop
@@ -678,10 +754,14 @@ class _BlastProgress:
             target = db.parent.name if db.parent.name not in ("blast", "") else db.parent.parent.name
             if db.parent.name == "dna":
                 target = f"{db.stem.replace('_', ' ')} mutation reference"
-        fraction = self.start + (self.stop - self.start) * min(1.0, self.done / self.expected)
-        self.done += 1
+        self.done += self.running
+        longest = program == "blastx" and target == "protein"
+        self.running = self.expected if longest else 1
+        share = min(1.0, self.done / (2 * self.expected))
         if self.progress:
-            self.progress(fraction, f"Searching {target or 'reference'} ({program})")
+            self.progress(self.start + (self.stop - self.start) * share,
+                          f"Searching {target or 'reference'} ({program})"
+                          + (", the longest step" if longest else ""))
 
 
 # -------------------------------------------------------------- the analysis
@@ -726,8 +806,29 @@ class AnalysisResult:
     workbook_errors: dict[str, str] = field(default_factory=dict)
 
 
-def ensure_databases(progress: ProgressFn | None = None, offline: bool = False) -> dict[str, str]:
-    """Download whatever first-launch database is missing. Returns failures."""
+#: Seconds for which a run does not repeat a failed download of organism typing data:
+#: behind a firewall it takes minutes to fail. The start of the app and Retry download
+#: do not wait.
+RETRY_AFTER = 4 * 3600
+
+
+def _failed_lately(store: DatabaseStore) -> dict[str, dict]:
+    """The recorded download failures of the last RETRY_AFTER seconds."""
+    lately = {}
+    for name, failure in databases.load_failures(store).items():
+        with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
+            when = time.mktime(time.strptime(failure["when"], "%Y-%m-%d %H:%M:%S"))
+            if 0 <= time.time() - when < RETRY_AFTER:
+                lately[name] = failure
+    return lately
+
+
+def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
+                     retry: bool = True) -> dict[str, str]:
+    """Download whatever first-launch database is missing. Returns failures.
+
+    Without *retry*, organism typing data that failed lately is not tried again.
+    """
     netfetch.install()
     rt = runtime.prepare()
     store = DatabaseStore(rt.db_root)
@@ -761,6 +862,14 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False) 
         LOG.warning("offline mode: not downloading %s", ", ".join(skipped))
         return {name: "offline" for name in skipped}
     failures: dict[str, str] = {}
+    lately = {} if retry else _failed_lately(store)
+    for key in [k for k in organism_todo if f"typing-{k}" in lately]:
+        organism_todo.remove(key)
+        failure = lately[f"typing-{key}"]
+        failures[f"typing-{key}"] = str(failure.get("reason", ""))
+        LOG.warning("not downloading the %s typing data again: it failed at %s (%s). To try "
+                    "now, use Retry download under Databases…, or --fetch-db",
+                    databases.organisms.get(key).title, failure["when"], failure.get("reason"))
     if todo:
         LOG.info("first launch: downloading %d database(s): %s",
                  len(todo), ", ".join(todo))
@@ -816,14 +925,15 @@ def _run_info(store: DatabaseStore, used: Sequence[str], missing: Sequence[str],
         databases=db_text,
         missing_databases=", ".join(missing),
         thresholds=thresholds,
-        notes=f"{SPECIES_NOTE} {READS_NOTE}",
+        notes=f"{SPECIES_NOTE if store.is_installed('species') else NO_SPECIES_NOTE} "
+              f"{READS_NOTE}",
         settings=settings.describe(used),
         missing_analyses=databases.missing_analyses(store),
     )
 
 
 #: Written beside each workbook: the full path of the assembly it is about.
-SOURCE_FILE = "source.txt"
+SOURCE_FILE = "hydra-win-source.txt"
 
 
 def _workbook_path(outdir: Path, name: str) -> Path:
@@ -831,66 +941,142 @@ def _workbook_path(outdir: Path, name: str) -> Path:
 
 
 def _report_source(outdir: Path, name: str) -> str | None:
-    """The assembly the report under *name* is about: None when there is no
-    report, "" when it is not recorded (reports made before 1.5.0)."""
-    if not os.path.exists(_workbook_path(outdir, name)):
-        return None
+    """The assembly that has *name* in the results folder, for its report or for a run
+    that is still going: None when the name is free, "" when the assembly is not
+    recorded (reports made before 1.5.0)."""
     try:
         return (outdir / name / SOURCE_FILE).read_text(
             encoding="utf-8", errors="surrogateescape").rstrip("\n")
     except OSError:
-        return ""
+        return "" if os.path.exists(_workbook_path(outdir, name)) else None
 
 
-def _record_source(path: Path, genome: Genome) -> None:
-    """Note what the workbook at *path* is about. Done before it is saved, so that no
-    report is ever left with another file's note."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.with_name(SOURCE_FILE).write_text(os.path.realpath(genome.path) + "\n",
-                                           encoding="utf-8", errors="surrogateescape")
+def _is_about(source: str | None, genome: Genome) -> bool:
+    return bool(source) and (os.path.normcase(source)
+                             == os.path.normcase(os.path.realpath(genome.path)))
+
+
+def _claim(outdir: Path, name: str, genome: Genome) -> bool:
+    """Take *name* in the results folder for *genome*; False when it is another file's.
+
+    The note is only ever created, never overwritten, so that of two runs that start
+    together one gets the name.
+    """
+    if _report_source(outdir, name) is None:
+        note = outdir / name / SOURCE_FILE
+        try:
+            note.parent.mkdir(parents=True, exist_ok=True)
+            with open(note, "x", encoding="utf-8", errors="surrogateescape") as handle:
+                handle.write(os.path.realpath(genome.path) + "\n")
+            return True
+        except FileExistsError:
+            pass  # another run was faster
+        except OSError:
+            return True  # saving the workbook says what is wrong with the folder
+    return _is_about(_report_source(outdir, name), genome)
+
+
+def _release(outdir: Path, genome: Genome) -> None:
+    """Give the name of a genome that got no report back, and leave no folder behind."""
+    path = _workbook_path(outdir, genome.name)
+    if not os.path.exists(path) and _is_about(_report_source(outdir, genome.name), genome):
+        with contextlib.suppress(OSError):
+            path.with_name(SOURCE_FILE).unlink()
+            path.parent.rmdir()
+
+
+def _own_reports(outdir: Path) -> dict[str, list[str]]:
+    """assembly -> the names of its reports in the results folder."""
+    own: dict[str, list[str]] = {}
+    for note in outdir.glob(f"*/{SOURCE_FILE}"):
+        name = note.parent.name
+        if os.path.exists(_workbook_path(outdir, name)):
+            own.setdefault(os.path.normcase(_report_source(outdir, name) or ""), []).append(name)
+    return own
 
 
 def _keep_reports(genomes: Sequence[Genome], outdir: Path) -> list[Genome]:
-    """*genomes*, renamed where *outdir* holds another file's report under the name.
+    """*genomes* with the names their reports get, each taken in *outdir*.
 
-    Assemblers call every result contigs.fasta, so the next patient's report
-    would replace the last one's. The report of the same file is replaced.
+    A file that has a report there keeps its name. Another file never gets it:
+    assemblers call every result contigs.fasta, and the next patient's report would
+    replace the last one's. The order of *genomes* does not matter.
     """
-    def available(name: str, genome: Genome) -> bool:
-        source = _report_source(outdir, name)
-        return source is None or (source != "" and os.path.normcase(source)
-                                  == os.path.normcase(os.path.realpath(genome.path)))
+    own = _own_reports(outdir)
+    taken = set(_TAKEN_BY_RUN)
+    names: dict[int, str] = {}
 
-    keep = [available(g.name, g) for g in genomes]
-    taken = {*_TAKEN_BY_RUN, *(g.name.lower() for g, ok in zip(genomes, keep) if ok)}
-    out = []
-    for genome, ok in zip(genomes, keep):
-        if not ok:
-            name, n = genome.base, 2
-            while name.lower() in taken or not available(name, genome):
-                name = f"{genome.base}_{n}"
-                n += 1
-            taken.add(name.lower())
-            LOG.warning("%s: the results folder already holds a report called %s for %s; this "
-                        "one is written as %s", genome.path, genome.name,
-                        _report_source(outdir, genome.name) or "an unknown file", name)
-            genome = replace(genome, name=name)
-        out.append(genome)
-    return out
+    def take(i: int, name: str) -> bool:
+        if name.lower() in taken or not _claim(outdir, name, genomes[i]):
+            return False
+        taken.add(name.lower())
+        names[i] = name
+        return True
+
+    order = sorted(range(len(genomes)), key=lambda i: _path_order(genomes[i].path))
+    for i in order:
+        planned = genomes[i].name.lower()
+        mine = own.get(os.path.normcase(os.path.realpath(genomes[i].path)), [])
+        for name in sorted(mine, key=lambda name: (name.lower() != planned, len(name), name)):
+            if take(i, name):
+                break
+    for i in order:
+        if i not in names:
+            take(i, genomes[i].name)
+    for i in order:
+        if i in names:
+            continue
+        genome = genomes[i]
+        folders = [os.path.normcase(os.path.dirname(path)) for path in (
+            _report_source(outdir, genome.name) or "", os.path.realpath(genome.path))]
+        options = _folder_names(genome.path, genome.base) if folders[0] != folders[1] else []
+        _first_free(options or [genome.name], lambda name, i=i: take(i, name))
+    for i, genome in enumerate(genomes):
+        if names[i] == genome.base:
+            continue
+        why = f"another file of this run is called {genome.base} too"
+        if names[i] != genome.name:
+            source = _report_source(outdir, genome.name)
+            why = ("its report in the results folder has that name"
+                   if source is None or _is_about(source, genome) else
+                   f"the results folder already holds {genome.name} for "
+                   f"{source or 'an unknown file'}")
+        LOG.warning("%s is written as %s: %s", os.path.abspath(genome.path), names[i], why)
+    return [replace(genome, name=names[i]) for i, genome in enumerate(genomes)]
 
 
 def _partial(path: Path) -> Path:
-    return path.with_name(path.name + ".part")
+    """The temporary name of a workbook: no longer than its own, which may be at the limit."""
+    return path.with_suffix(".part")
+
+
+#: Whether a file in use cannot be replaced (a flag so tests can set it).
+WINDOWS = os.name == "nt"
+
+
+def _put_in_place(partial: Path, path: Path) -> None:
+    """Rename *partial* to *path*. On Windows a virus scanner or OneDrive can have one of
+    them open for a moment; Excel keeps it open for longer than this waits."""
+    for wait in (0.2, 0.8, 2.0) if WINDOWS else ():
+        try:
+            os.replace(partial, path)
+            return
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(partial, path)
 
 
 def _save(path: Path, write, content, info: excel.RunInfo, **options) -> None:
     """Save a workbook under a temporary name, then put it in place: a full disk or a
     lost network share must not destroy the workbook that is there."""
     partial = _partial(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         write(content, partial, info, **options)
-        os.replace(partial, path)
-    except BaseException:
+        _put_in_place(partial, path)
+    except BaseException as exc:
+        # The failed writer still has the file open, and Windows deletes no open file.
+        traceback.clear_frames(exc.__traceback__)
         with contextlib.suppress(OSError):
             partial.unlink()
         raise
@@ -917,16 +1103,18 @@ def _check_length(path: Path) -> None:
         return  # not about the length; saving reports it
     except OSError:
         raise HydraError(f"the path of its report is too long ({length} characters). Choose a "
-                         "results folder with a shorter path, or give the file a shorter "
-                         "name") from None
+                         "results folder with a shorter path, or give the file and its folder "
+                         "shorter names") from None
 
 
 def _clear_old_runs(work_root: Path) -> None:
     """Remove the scratch folders of runs that never ended, such as when the window
-    was closed. Only after a day without a change: another window may be running."""
-    for folder in work_root.glob("run-*"):
+    was closed. Only after a week without a change: another window may be running, on
+    a PC that slept. Folders called run-* are from versions that also kept some on
+    request."""
+    for folder in work_root.glob("scratch-*"):
         with contextlib.suppress(OSError):
-            if time.time() - folder.stat().st_mtime > 86400:
+            if time.time() - folder.stat().st_mtime > 7 * 86400:
                 shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -984,15 +1172,9 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     if not genomes:
         raise HydraError("no FASTA assemblies found among the inputs "
                          "(.fasta, .fa, .fna, .fas, optionally .gz)")
-    LOG.info("%d assembl%s: %s", len(genomes), "y" if len(genomes) == 1 else "ies",
-             ", ".join(g.name for g in genomes))
-    for g in genomes:
-        if g.renamed:
-            LOG.warning("%s: another assembly is already called %s; this one is written as %s",
-                        g.path.name, g.base, g.name)
-    genomes = _keep_reports(genomes, outdir)
 
-    failures = ensure_databases(progress=lambda f, m: report(None, m), offline=offline)
+    failures = ensure_databases(progress=lambda f, m: report(None, m), offline=offline,
+                                retry=False)
     store = DatabaseStore(rt.db_root)
     databases.require_core(store)
     used = [name for name in databases.SCREEN if store.is_installed(name)]
@@ -1017,8 +1199,9 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
         # organism, and the pipeline records that against the sample itself.
         LOG.info("organism typing data not installed for: %s", ", ".join(absent))
 
-    config = Config(db_dir=rt.db_root, threads=settings.resolved_threads(), plus=True,
-                    auto_organism=True, keep_temp=keep_temp, thresholds=settings.thresholds())
+    config = Config(db_dir=rt.db_root, databases=used, threads=settings.resolved_threads(),
+                    plus=True, auto_organism=True, keep_temp=keep_temp,
+                    thresholds=settings.thresholds())
     LOG.info("settings: %s", settings.summary())
     options = RunOptions(databases=used, mlst=True, typing=True, protein=True,
                          point_mutations=True, reads_genes=False, reads_mlst=False,
@@ -1027,8 +1210,8 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     info = _run_info(store, used, missing, config, settings)
     pipeline = Pipeline(config, store, options)
 
-    run_id = (f"{'kept' if keep_temp else 'run'}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-"
-              f"{threading.get_ident() % 10000}")
+    run_id = (f"{'kept' if keep_temp else 'scratch'}-{time.strftime('%Y%m%d-%H%M%S')}-"
+              f"{os.getpid()}-{threading.get_ident() % 10000}")
     _clear_old_runs(rt.work_root)
     workdir = rt.work_root / run_id
     nucl = [n for n in used if n != "protein"]
@@ -1039,6 +1222,9 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     workbooks: dict[str, Path] = {}
     workbook_errors: dict[str, str] = {}
     failed: dict[str, str] = {}
+    genomes = _keep_reports(genomes, outdir)
+    LOG.info("%d assembl%s: %s", len(genomes), "y" if len(genomes) == 1 else "ies",
+             ", ".join(g.name for g in genomes))
     try:
         for index, genome in enumerate(genomes):
             start = 0.02 + span * index
@@ -1050,7 +1236,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
 
             notify(GenomeEvent(genome, "running"))
             report(start, prefix + "preparing")
-            tracker = _BlastProgress(expected=len(nucl) + 6, progress=step, start=start,
+            tracker = _BlastProgress(expected=len(nucl) + 5, progress=step, start=start,
                                      stop=start + 0.92 * span)
             winsafe.add_listener(tracker)
             path = _workbook_path(outdir, genome.name)
@@ -1064,7 +1250,9 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                 excel.score_counted_genes(result, esbl_alleles(store.root))
                 step(start + 0.95 * span, f"writing {genome.name}.xlsx")
                 try:
-                    _record_source(path, genome)
+                    # Again, in case the folder was deleted during the analysis.
+                    if not _claim(outdir, genome.name, genome):
+                        raise OSError("another assembly has its name in the results folder")
                     _save(path, excel.write_genome_workbook, result, info,
                           databases=databases.SCREEN)
                 except OSError as exc:
@@ -1099,6 +1287,8 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                                workbook=workbooks.get(genome.name),
                                workbook_error=workbook_error))
     finally:
+        for genome in genomes:
+            _release(outdir, genome)
         if not keep_temp:
             shutil.rmtree(workdir, ignore_errors=True)
 

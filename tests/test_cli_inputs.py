@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -107,17 +108,31 @@ def test_an_unreadable_path_named_explicitly_does_not_lose_the_others(tmp_path, 
     assert not intake.missing
 
 
-def test_a_listing_that_breaks_off_keeps_what_was_found(tmp_path, monkeypatch):
-    found = fasta(tmp_path / "run" / "a.fasta")
+def cannot_list(monkeypatch, *names):
+    """Make these folders behave like ones the user has no right to list."""
+    real = os.scandir
 
-    def rglob(self, pattern):
-        yield found
-        raise OSError(5, "Input/output error", str(tmp_path / "run" / "sub"))
+    def scandir(path):
+        if Path(path).name in names:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
 
-    monkeypatch.setattr(Path, "rglob", rglob)
+
+def test_a_folder_that_cannot_be_listed_is_said_and_the_rest_is_kept(tmp_path, monkeypatch):
+    found = [fasta(tmp_path / "run" / name) for name in ("a.fasta", "z/b.fasta")]
+    for name in ("sub", "$RECYCLE.BIN", "System Volume Information"):
+        fasta(tmp_path / "run" / name / "old.fasta")
+    cannot_list(monkeypatch, "sub", "$RECYCLE.BIN", "System Volume Information")
     intake = core.scan_inputs([tmp_path / "run"])
-    assert intake.assemblies == [found]
+    assert intake.assemblies == found
     assert intake.unreadable == [tmp_path / "run" / "sub"]
+    assert "1 file or folder could not be read (sub)" in intake.rejection_message()
+
+
+def test_deleted_genomes_in_the_recycle_bin_are_not_added(tmp_path):
+    fasta(tmp_path / "usb" / "$RECYCLE.BIN" / "S-1-5" / "$R1.fasta")
+    assert core.scan_inputs([tmp_path / "usb"]).assemblies == []
 
 
 def test_macos_companion_files_are_not_genomes(tmp_path):
@@ -183,6 +198,15 @@ def test_an_unreadable_input_is_reported_and_fails_the_command(engine, tmp_path,
     assert cli.main(["--cli", str(tmp_path / "run"), "--out", str(tmp_path / "out")]) == 1
     failed = [x for x in capsys.readouterr().out.splitlines() if "FAILED" in x]
     assert len(failed) == 1 and "link.fasta" in failed[0]
+
+
+def test_a_folder_that_cannot_be_listed_fails_the_command(engine, tmp_path, monkeypatch,
+                                                           capsys):
+    fasta(tmp_path / "run" / "good.fasta")
+    locked = fasta(tmp_path / "run" / "locked" / "S2.fasta").parent
+    cannot_list(monkeypatch, "locked")
+    assert cli.main(["--cli", str(tmp_path / "run"), "--out", str(tmp_path / "out")]) == 1
+    assert f"{locked}\tFAILED: it cannot be read" in capsys.readouterr().out.splitlines()
 
 
 def test_a_complete_run_with_reads_beside_it_still_succeeds(engine, tmp_path, capsys):

@@ -36,7 +36,7 @@ def test_genome_names_are_safe_and_unique(tmp_path):
     files = [tmp_path / "a" / "K. pneumoniae: isolate.fasta.gz", tmp_path / "b" / "CON.fa",
              tmp_path / "c" / "sample.fna", tmp_path / "d" / "sample.fas"]
     names = core.name_genomes(files)
-    assert list(names) == ["K. pneumoniae_ isolate", "_CON", "sample", "sample_2"]
+    assert list(names) == ["K. pneumoniae_ isolate", "_CON", "c_sample", "d_sample"]
 
 
 def test_expand_inputs(tmp_path):
