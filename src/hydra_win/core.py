@@ -127,6 +127,10 @@ class Intake:
 _SYSTEM_FOLDERS = {"$recycle.bin", "system volume information"}
 
 
+def _is_junction(path: Path | str) -> bool:
+    return getattr(os.path, "isjunction", lambda _: False)(path)  # Python 3.12
+
+
 def scan_inputs(paths: Iterable[Path | str]) -> Intake:
     """Files and folders -> assemblies, plus what was left out (folders recurse)."""
     intake = Intake()
@@ -149,7 +153,9 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
             children = []
 
             def skipped(exc: OSError, root=path) -> None:
-                intake.unreadable.append(Path(exc.filename or root))
+                # Documents holds locked junctions, such as My Music, that nobody can open.
+                if not _is_junction(exc.filename or root):
+                    intake.unreadable.append(Path(exc.filename or root))
 
             # Only names are looked at here: on a network drive each question about a
             # file takes a moment, and a folder can hold thousands of other files.
@@ -213,13 +219,20 @@ def genome_name(path: Path | str) -> str:
 
 
 def _safe_name(name: str, end: str = "") -> str:
-    """*name*, then *end*, as a folder name Windows takes, of at most 100 characters."""
+    """*name*, then *end*, as a folder name Windows takes, of at most 100 characters.
+
+    A longer one loses its middle: the start tells the run, and the end the sample.
+    """
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
     if not name:
         name = "genome"
     if name.upper().split(".")[0] in _RESERVED:
         name = f"_{name}"
-    return name[:100 - len(end)].rstrip(" .") + end
+    room = 100 - len(end)
+    if len(name) > room:
+        half = room // 2
+        name = f"{name[:half - 2].rstrip(' .')}..{name[-half:].lstrip(' .')}"
+    return name.rstrip(" .") + end
 
 
 @dataclass(frozen=True)
@@ -230,6 +243,9 @@ class Genome:
     path: Path
     #: The name derived from the file name alone.
     base: str
+    #: Its real path when the run started. Looked up once: a link or a network drive
+    #: that goes away during the run would change it.
+    source: str = field(default="", compare=False)
 
     @property
     def renamed(self) -> bool:
@@ -948,16 +964,19 @@ def _report_source(outdir: Path, name: str) -> str | None:
     """The assembly that has *name* in the results folder, for its report or for a run
     that is still going: None when the name is free, "" when the assembly is not
     recorded (reports made before 1.5.0)."""
-    try:
-        return (outdir / name / SOURCE_FILE).read_text(
-            encoding="utf-8", errors="surrogateescape").rstrip("\n")
-    except OSError:
-        return "" if os.path.exists(_workbook_path(outdir, name)) else None
+    source = ""
+    with contextlib.suppress(OSError):  # blank after a power cut or on a full disk
+        source = (outdir / name / SOURCE_FILE).read_text(
+            encoding="utf-8", errors="surrogateescape").strip("\0\n")
+    return source or ("" if os.path.exists(_workbook_path(outdir, name)) else None)
+
+
+def _source(genome: Genome) -> str:
+    return genome.source or os.path.realpath(genome.path)
 
 
 def _is_about(source: str | None, genome: Genome) -> bool:
-    return bool(source) and (os.path.normcase(source)
-                             == os.path.normcase(os.path.realpath(genome.path)))
+    return bool(source) and os.path.normcase(source) == os.path.normcase(_source(genome))
 
 
 def _claim(outdir: Path, name: str, genome: Genome) -> bool:
@@ -970,14 +989,28 @@ def _claim(outdir: Path, name: str, genome: Genome) -> bool:
         note = outdir / name / SOURCE_FILE
         try:
             note.parent.mkdir(parents=True, exist_ok=True)
-            with open(note, "x", encoding="utf-8", errors="surrogateescape") as handle:
-                handle.write(os.path.realpath(genome.path) + "\n")
+            # A blank note is one that another run is writing now, or a damaged one.
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - note.stat().st_mtime > 60:
+                    note.unlink()
+            _write_note(note, genome)
             return True
         except FileExistsError:
             pass  # another run was faster
         except OSError:
             return True  # saving the workbook says what is wrong with the folder
     return _is_about(_report_source(outdir, name), genome)
+
+
+def _write_note(note: Path, genome: Genome) -> None:
+    """Write the note, unless there is one. A blank one would keep the name taken."""
+    handle = open(note, "x", encoding="utf-8", errors="surrogateescape")  # noqa: SIM115
+    try:
+        with handle:
+            handle.write(_source(genome) + "\n")
+    except OSError:
+        note.unlink(missing_ok=True)
+        raise
 
 
 def _release(outdir: Path, genome: Genome) -> None:
@@ -1006,6 +1039,7 @@ def _keep_reports(genomes: Sequence[Genome], outdir: Path) -> list[Genome]:
     assemblers call every result contigs.fasta, and the next patient's report would
     replace the last one's. The order of *genomes* does not matter.
     """
+    genomes = [replace(genome, source=_source(genome)) for genome in genomes]
     own = _own_reports(outdir)
     taken = set(_TAKEN_BY_RUN)
     names: dict[int, str] = {}
@@ -1020,7 +1054,7 @@ def _keep_reports(genomes: Sequence[Genome], outdir: Path) -> list[Genome]:
     order = sorted(range(len(genomes)), key=lambda i: _path_order(genomes[i].path))
     for i in order:
         planned = genomes[i].name.lower()
-        mine = own.get(os.path.normcase(os.path.realpath(genomes[i].path)), [])
+        mine = own.get(os.path.normcase(_source(genomes[i])), [])
         for name in sorted(mine, key=lambda name: (name.lower() != planned, len(name), name)):
             if take(i, name):
                 break
@@ -1032,7 +1066,7 @@ def _keep_reports(genomes: Sequence[Genome], outdir: Path) -> list[Genome]:
             continue
         genome = genomes[i]
         folders = [os.path.normcase(os.path.dirname(path)) for path in (
-            _report_source(outdir, genome.name) or "", os.path.realpath(genome.path))]
+            _report_source(outdir, genome.name) or "", _source(genome))]
         options = _folder_names(genome.path, genome.base) if folders[0] != folders[1] else []
         _first_free(options or [genome.name], lambda name, i=i: take(i, name))
     for i, genome in enumerate(genomes):
@@ -1050,8 +1084,9 @@ def _keep_reports(genomes: Sequence[Genome], outdir: Path) -> list[Genome]:
 
 
 def _partial(path: Path) -> Path:
-    """The temporary name of a workbook: no longer than its own, which may be at the limit."""
-    return path.with_suffix(".part")
+    """The temporary name of a workbook, another one for each run that is going on. It is
+    shorter than that of the note beside the workbook: the path may be at the limit."""
+    return path.with_name(f"~{os.getpid():x}.part")
 
 
 #: Whether a file in use cannot be replaced (a flag so tests can set it).
@@ -1078,6 +1113,10 @@ def _save(path: Path, write, content, info: excel.RunInfo, **options) -> None:
     try:
         write(content, partial, info, **options)
         _put_in_place(partial, path)
+        for old in path.parent.glob("~*.part"):  # left by runs that were killed
+            with contextlib.suppress(OSError):
+                if time.time() - old.stat().st_mtime > 86400:
+                    old.unlink()
     except BaseException as exc:
         # The failed writer still has the file open, and Windows deletes no open file.
         traceback.clear_frames(exc.__traceback__)
@@ -1095,10 +1134,12 @@ def _not_saved(path: Path, exc: OSError) -> str:
 
 def _check_length(path: Path) -> None:
     """Raise if the system refuses a path this long: before the analysis, not after it."""
-    length = len(os.path.abspath(path))
+    note = path.with_name(SOURCE_FILE)
+    length = max(len(os.path.abspath(path)), len(os.path.abspath(note)))
     if length < 240:  # Windows' limits are 248 for a folder and 260 for a file
         return
-    probe = _partial(path)
+    # As long as the longer one of the two.
+    probe = path.with_name("~" * max(len(path.name), len(note.name)))
     try:
         probe.parent.mkdir(parents=True, exist_ok=True)
         probe.touch()
@@ -1329,6 +1370,9 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                         raise OSError("another assembly has its name in the results folder")
                     _save(path, excel.write_genome_workbook, result, info,
                           databases=databases.SCREEN)
+                    # A second window with the same file gives the name back if it is closed.
+                    with contextlib.suppress(OSError):
+                        _write_note(path.with_name(SOURCE_FILE), genome)
                 except OSError as exc:
                     # The analysis is good: keep it for the cumulative workbook.
                     workbook_error = _not_saved(path, exc)

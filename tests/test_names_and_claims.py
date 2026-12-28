@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import os
 import random
 import re
 import shutil
@@ -62,6 +64,7 @@ def test_names_are_distinct_and_valid_on_windows_in_any_order(tmp_path):
     files = [tmp_path / folder / name for folder in folders for name in (
         "contigs.fasta", "Contigs.fa", "CON.fasta", "b.fna", "n" * 130 + ".fasta",
         "hydra-win.log.fa", "S1_contigs.fasta")]
+    files = list(dict.fromkeys(files))                  # on Windows, S1 and s1 are one folder
     expected = dict(zip(files, names(files)))
     assert len({name.lower() for name in expected.values()}) == len(files)
     for name in expected.values():
@@ -264,11 +267,113 @@ def test_a_workbook_held_for_a_moment_is_saved(tmp_path, monkeypatch, windows, r
 
 
 @pytest.mark.parametrize("name", ["S1", "GCF_000240185.1_genomic", "S1.xlsx"])
-def test_the_temporary_name_is_not_longer_than_the_workbooks(tmp_path, name):
+def test_the_temporary_name_is_not_longer_than_the_note(tmp_path, monkeypatch, name):
     path = core._workbook_path(tmp_path, name)
+    monkeypatch.setattr(core.os, "getpid", lambda: 2**32 - 1)
     partial = core._partial(path)
     assert partial.parent == path.parent and partial != path
-    assert len(str(partial)) <= len(str(path))
+    assert len(partial.name) <= len(core.SOURCE_FILE)
+    monkeypatch.setattr(core.os, "getpid", lambda: 7)
+    assert core._partial(path) != partial               # two runs never share one
+
+
+# ------------------------------------------- what a second look at these fixes found
+def test_patients_with_long_names_are_never_mistaken(tmp_path):
+    files = [tmp_path / f"{'hospital_ward_' * 4}{run}" / f"{'bloodculture_' * 4}patient_{n}.fasta"
+             for run in ("may", "june") for n in (1, 12)]
+    names = [genome.name for genome in core.plan_genomes(files)]
+    assert len(set(names)) == 4 and max(map(len, names)) <= 100
+    assert [name.rsplit("_", 1)[1] for name in names] == ["1", "12", "1", "12"]
+
+
+def test_a_link_that_goes_away_during_the_run_does_not_lose_the_report(run, tmp_path,
+                                                                        monkeypatch):
+    target = assembly(tmp_path / "server" / "S1.fasta")
+    link = tmp_path / "S1.fasta"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("no links here")
+    analyse = test_run_reports._Pipeline.run
+
+    def unplugged(self, *args):
+        link.unlink()
+        return analyse(self, *args)
+    monkeypatch.setattr(test_run_reports._Pipeline, "run", unplugged)
+    result, _ = run([link])
+    assert not result.failed and not result.workbook_errors
+    assert (tmp_path / "out" / "S1" / "S1.xlsx").exists()
+
+
+def test_the_real_path_is_looked_up_once(tmp_path, monkeypatch):
+    [genome] = core._keep_reports([core.Genome("S1", tmp_path / "S1.fasta", "S1")], tmp_path)
+    monkeypatch.setattr(core.os.path, "realpath", lambda path: f"Z:/{path}")
+    assert core._claim(tmp_path, "S1", genome)          # still its own
+    core._release(tmp_path, genome)
+    assert not (tmp_path / "S1").exists()
+
+
+def test_a_locked_junction_is_not_reported_as_unreadable(tmp_path, monkeypatch):
+    good = assembly(tmp_path / "Documents" / "S1.fasta")
+    walk = os.walk
+
+    def windows(top, onerror=None, **options):
+        for name in ("My Music", "patients"):
+            onerror(PermissionError(13, "Access is denied", str(Path(top) / name)))
+        yield from walk(top, onerror=onerror, **options)
+    monkeypatch.setattr(core.os, "walk", windows)
+    monkeypatch.setattr(core.os.path, "isjunction", lambda path: str(path).endswith("My Music"),
+                        raising=False)
+    intake = core.scan_inputs([tmp_path / "Documents"])
+    assert intake.assemblies == [good]
+    assert [path.name for path in intake.unreadable] == ["patients"]
+
+
+@pytest.mark.parametrize("content", ["", "\0" * 80], ids=["empty", "zeros"])
+def test_a_blank_note_does_not_block_its_name(tmp_path, content):
+    genome = core.Genome("S1", tmp_path / "S1.fasta", "S1")
+    note = tmp_path / "S1" / core.SOURCE_FILE
+    note.parent.mkdir()
+    note.write_text(content)
+    assert not core._claim(tmp_path, "S1", genome)      # another run may be writing it now
+    os.utime(note, (time.time() - 90,) * 2)
+    assert core._claim(tmp_path, "S1", genome)
+    assert note.read_text().strip() == os.path.realpath(genome.path)
+
+
+def test_a_note_that_cannot_be_written_leaves_nothing_behind(tmp_path, monkeypatch):
+    class Full(io.StringIO):
+        def write(self, _text):
+            raise OSError(28, "No space left on device")
+
+    def full(path, *_args, **_options):
+        Path(path).touch()
+        return Full()
+    monkeypatch.setattr(core, "open", full, raising=False)
+    assert core._claim(tmp_path, "S1", core.Genome("S1", tmp_path / "S1.fasta", "S1"))
+    assert not (tmp_path / "S1" / core.SOURCE_FILE).exists()
+
+
+def test_the_length_check_covers_the_note(tmp_path, monkeypatch):
+    out = tmp_path / ("o" * (238 - len(str(tmp_path)) - 1))
+    tried = []
+    monkeypatch.setattr(Path, "touch", lambda self, *_: tried.append(self))
+    monkeypatch.setattr(Path, "unlink", lambda self, *_: None)
+    core._check_length(core._workbook_path(out, "S1"))
+    assert [len(path.name) for path in tried] == [len(core.SOURCE_FILE)]
+
+
+def test_a_report_gets_its_note_back_when_another_window_released_the_name(run, tmp_path,
+                                                                           monkeypatch):
+    real = excel.write_genome_workbook
+
+    def write(result, path, *args, **options):
+        path.with_name(core.SOURCE_FILE).unlink()       # the other window was closed now
+        return real(result, path, *args, **options)
+    monkeypatch.setattr(excel, "write_genome_workbook", write)
+    file = assembly(tmp_path / "S1.fasta")
+    run([file])
+    assert core._report_source(tmp_path / "out", "S1") == os.path.realpath(file)
 
 
 # ----------------------------------------------- failed downloads (B143)

@@ -205,9 +205,13 @@ def test_a_cumulative_workbook_that_was_skipped_is_reported(run, tmp_path):
 
 
 # ------------------------------------------------------------ names and paths
-def test_a_name_cut_to_length_does_not_end_in_a_space_or_dot():
-    assert core.genome_name("x" * 99 + " tail.fasta") == "x" * 99
-    assert core.genome_name("x" * 98 + ". tail.fasta") == "x" * 98
+def test_a_long_name_keeps_its_end_where_the_sample_number_is():
+    names = [core.genome_name(f"{'run_' * 30}patient_{n}.fasta") for n in (1, 12)]
+    assert [name[-10:] for name in names] == ["_patient_1", "patient_12"]
+    assert all(len(name) <= 100 and name.startswith("run_run_") for name in names)
+    # No space or dot at the cut, nor at the end.
+    assert core.genome_name("x" * 47 + ". " + "-" * 40 + " ." + "y" * 49 + ".fasta") == \
+        "x" * 47 + ".." + "y" * 49
 
 
 def test_a_path_that_is_too_long_fails_before_the_analysis(run, tmp_path, monkeypatch):

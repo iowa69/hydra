@@ -838,7 +838,7 @@ def test_what_is_installed_is_only_replaced_on_request(tmp_path, monkeypatch):
     assert databases.install(store, ["card"], force=True) == {} and asked == ["card"]
     entry = DatabaseStore(store.root).installed()["card"]
     assert entry["sequences"] == 1 and entry["source"] == databases.source_url("card")
-    assert entry["path"] == "nucl/card" and entry["installed"] > RETRIEVED
+    assert Path(entry["path"]) == Path("nucl/card") and entry["installed"] > RETRIEVED
     folder = store.root / "nucl" / "card"
     assert sorted(path.name for path in folder.iterdir()) == ["meta.tsv", "sequences.fna"]
     # It is built elsewhere, and still gets its classes from the protein database.

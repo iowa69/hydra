@@ -46,7 +46,8 @@ works, and every result says what could not be done. See
 **Add files…** or **Add folder…**. Each genome gets a row. *Sample* is the name its
 results will be saved under: the name of the file. Files with the same name, such as the
 `contigs.fasta` SPAdes writes for every sample, also get the name of their folder:
-`S1\contigs.fasta` and `S2\contigs.fasta` become `S1_contigs` and `S2_contigs`.
+`S1\contigs.fasta` and `S2\contigs.fasta` become `S1_contigs` and `S2_contigs`. A name of
+more than 100 characters loses its middle, shown as `..`, and keeps its start and its end.
 
 <p align="center"><img src="screenshots/window-1-empty.png" alt="The empty HYDRA-Win window" width="860"></p>
 

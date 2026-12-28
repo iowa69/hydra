@@ -1321,11 +1321,22 @@ class DatabasesDialog:
                 (f" · {when}" if when else "")
         return f"MISSING: {reason or 'not installed'}"
 
+    def _show_missing(self) -> None:
+        """Scroll to the missing ones: at the end of the list they are out of sight."""
+        if not self.win.winfo_exists():
+            return
+        if not self.tree.winfo_viewable():  # it does not know its own height yet
+            self.app.root.after(50, self._show_missing)
+            return
+        self.tree.update_idletasks()
+        for iid in self.missing_lines[-1:] + self.missing_lines[:1]:  # the first matters most
+            self.tree.see(iid)
+
     def fill(self, rows: list[dict]) -> None:
         self.rows = rows
         self.tree.delete(*self.tree.get_children())
         width = self.COLUMNS[2][2]
-        missing_lines = []
+        self.missing_lines = []
         for row in rows:
             route = {"bundled": "Bundled in the zip",
                      "first launch": "Downloaded on this PC",
@@ -1337,10 +1348,8 @@ class DatabasesDialog:
                                        values=("", "", line) if n else (row["title"], route, line),
                                        tags=("missing",) if _incomplete(row) else ())
                 if _incomplete(row):
-                    missing_lines.append(iid)
-        if missing_lines:  # at the end of the list, out of sight; the first one matters most
-            self.tree.see(missing_lines[-1])
-            self.tree.see(missing_lines[0])
+                    self.missing_lines.append(iid)
+        self._show_missing()
         app = self.app
         missing = [r for r in rows if _incomplete(r)]
         if app.db_work == "preparing":

@@ -145,8 +145,16 @@ def test_an_error_alone_keeps_retry_available(app, store):
 def test_a_missing_part_at_the_end_of_the_list_is_in_view(app, store):
     store.rows = [row(f"db{n}", f"Database {n}") for n in range(21)] + [saureus()]
     dialog = app.show_databases()
-    dialog.win.update()
-    assert dialog.tree.yview()[1] == 1.0
+    until(app, lambda: dialog.tree.yview()[1] == 1.0)
+    dialog.fill(store.rows[:-1])
+    until(app, lambda: dialog.tree.yview()[0] == 0.0)
+    dialog.fill(store.rows)                             # with the window open
+    until(app, lambda: dialog.tree.yview()[1] == 1.0)
+    dialog.win.withdraw()
+    dialog.fill(store.rows)
+    dialog.close()                                      # before it could scroll
+    time.sleep(0.1)
+    app.root.update()
 
 
 def test_a_long_reason_is_shown_whole(app, store):
