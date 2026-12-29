@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import zipfile
+from xml.etree import ElementTree
 
 import pytest
 from openpyxl import load_workbook
@@ -87,7 +88,8 @@ def test_the_rule_text_knows_a_typed_90_from_automatic():
     assert ">= 90% of the reference gene (set by user)" in calls.rule_text(
         core.Settings(gene_coverage=90.0).bar())
     # The search cut-offs do not change what a resistance gene needs.
-    assert calls.rule_text(core.Settings(min_identity=85.0).bar()) == calls.RULE_TEXT
+    assert calls.rule_text(core.Settings(min_identity=85.0).bar()).startswith(
+        calls.AMR_RULE_TEXT)
 
 
 # ---- B121, B95: one typing column per organism --------------------------------
@@ -369,7 +371,7 @@ def test_the_rule_says_where_a_weak_hit_of_another_catalogue_is(tmp_path):
     assert not any("blaNDM-1" in summary[f"{title} (names)"] for title in lists)
     for settings in (core.Settings(), core.Settings(gene_identity=95.0)):
         assert "AMR_to_check sheet" in calls.rule_text(settings.bar())
-    assert "AMR_to_check" not in calls.rule_text(core.Settings(count_other=True).bar())
+    assert "sheet alone" not in calls.rule_text(core.Settings(count_other=True).bar())
     row = {r["Gene"]: r for r in _table(wb["AMR_to_check"])}["blaNDM-1"]
     assert row["Confident call"] == (f"{calls.NOT_COUNTED}; 82% identity: a related gene, "
                                      "not necessarily this one")
@@ -455,3 +457,264 @@ def test_both_workbooks_give_the_full_path_of_each_assembly(tmp_path):
     rows = _table(_cumulative(tmp_path, *results)["Summary"])
     assert {r["Assembly"]: r["Input file"] for r in rows} == {r.sample: r.inputs[0]
                                                               for r in results}
+
+
+# ---- each virulence call is judged by the cut-off of its own database ------------------------------------
+def _hits_at(database, element_type, places, **kw):
+    """One hit of *database* at every (identity, coverage), each on a locus of its own."""
+    return [_hit("g", database, f"{database}-{identity:g}-{coverage:g}", start=2000 * i + 1,
+                 end=2000 * i + 900, contig=database, identity=identity, coverage=coverage,
+                 element_type=element_type, drug_class="",
+                 method="BLASTX" if database == "protein" else "BLASTN",
+                 resolution="COMPLETE" if coverage >= 90 else "PARTIAL")
+            for i, (identity, coverage) in enumerate(places)]
+
+
+@pytest.mark.parametrize("settings, counted", [
+    (dict(per_database={"vfdb": (98.0, None)}), {"protein", "ecoli_vf", "ncbi"}),
+    (dict(per_database={"vfdb": (None, 98.0)}), {"protein", "ecoli_vf", "ncbi"}),
+    (dict(per_database={"ecoli_vf": (98.0, None)}), {"protein", "vfdb", "ncbi"}),
+    # A cut-off for every nucleotide database is not one for the protein search.
+    (dict(min_identity=98.0), {"protein"}), (dict(min_coverage=98.0), {"protein"}),
+    (dict(gene_identity=98.0), set())])
+def test_a_cutoff_applies_to_the_calls_of_its_own_database_only(settings, counted):
+    result = _result("g")
+    result.hits = [hit for database in ("protein", "vfdb", "ecoli_vf", "ncbi")
+                   for hit in _hits_at(database, "VIRULENCE", [(96.0, 96.0)])]
+    result.hydra_win_bar = core.Settings(**settings).bar()
+    ok, check, labels = excel.category_rows(result, excel.VIRULENCE)
+    assert {hit.database for hit in ok} == counted
+    assert {hit.database for hit in check} == {"protein", "vfdb", "ecoli_vf", "ncbi"} - counted
+
+
+def test_a_cutoff_for_ecoli_vf_alone_counts():
+    settings = core.Settings(per_database={"ecoli_vf": (70.0, 50.0)})
+    [found] = _hits_at("ecoli_vf", "VIRULENCE", [(75.0, 55.0)])
+    assert _counted(excel.VIRULENCE, settings, found)
+    [other] = _hits_at("vfdb", "VIRULENCE", [(75.0, 55.0)])
+    assert not _counted(excel.VIRULENCE, settings, other)
+
+
+def test_the_reason_names_the_cutoff_the_call_was_held_to():
+    result = _result("g")
+    shared = dict(start=1, end=900, element_type="VIRULENCE", drug_class="")
+    result.hits = [_hit("g", "vfdb", "fepD", identity=79.0, **shared),
+                   _hit("g", "ecoli_vf", "fepD", identity=97.0, primary=False, **shared)]
+    result.hydra_win_bar = core.Settings(per_database={"ecoli_vf": (98.0, None)}).bar()
+    _, [row], labels = excel.category_rows(result, excel.VIRULENCE)
+    assert labels[id(row)] == "check: 79% identity, below the 80% abricate applies"
+    result.hydra_win_bar = core.Settings(per_database={"vfdb": (98.0, None)}).bar()
+    [row], _, labels = excel.category_rows(result, excel.VIRULENCE)
+    assert labels[id(row)] == "confident (ecoli_vf: 97% identity, 100% coverage)"
+
+
+def test_the_pivots_best_call_is_one_its_category_would_count(tmp_path):
+    result = _result("g")
+    shared = dict(contig="c1", start=1, end=900, element_type="VIRULENCE", drug_class="")
+    result.hits = [_hit("g", "vfdb", "iucA", identity=99.0, coverage=85.0, resolution="PARTIAL",
+                        **shared),                          # enough for a virulence gene (80%)
+                   _hit("g", "ecoli_vf", "iucA", identity=88.0, coverage=95.0, primary=False,
+                        **shared)]
+
+    def best():
+        [row] = _table(_genome(tmp_path, result)["Pivot"], header_row=5)
+        return row["Best identity (%)"], row["Coverage (%)"]
+    assert best() == (99, 85)
+    result.hydra_win_bar = core.Settings(per_database={"vfdb": (None, 90.0)}).bar()
+    assert best() == (88, 95)
+
+
+# ---- what counts, over many combinations of database, identity, coverage and setting -----------------------
+#: (database, element type, the family's own cut-off) -> (identity, coverage) from which
+#: Automatic counts a call that no other database makes. Written out, not read from the code.
+AUTOMATIC = {
+    ("protein", "AMR", None): (90, 90), ("protein", "AMR", 85.0): (85, 90),
+    ("protein", "AMR", 98.0): (98, 90), ("ncbi", "AMR", None): (101, 101),
+    ("protein", "STRESS", None): (90, 90), ("megares", "STRESS", None): (101, 101),
+    # The protein search itself reports nothing below 90%, or the family's own cut-off.
+    ("protein", "VIRULENCE", None): (90, 80), ("protein", "VIRULENCE", 85.0): (85, 80),
+    ("vfdb", "VIRULENCE", None): (80, 80),
+    ("ecoli_vf", "VIRULENCE", None): (80, 80), ("ncbi", "VIRULENCE", None): (80, 80),
+    ("plasmidfinder", "PLASMID", None): (95, 60)}
+GRID = [(identity, coverage) for identity in (75.0, 82.0, 88.0, 92.0, 96.0, 99.0)
+        for coverage in (55.0, 65.0, 75.0, 85.0, 95.0)]
+
+
+def _counted_places(settings, groups):
+    """{group: the places counted}, for hits of each group at every place of the grid.
+
+    A group is one (database, element type, own cut-off), or two that call the same
+    loci, the second always at 92% identity over 85%. As in a run, a hit below the
+    search cut-off is not there at all."""
+    thresholds = settings.thresholds()
+    out = {}
+    for group in groups:
+        calls_ = group if isinstance(group[0], tuple) else (group,)
+        hits = []
+        for i, place in enumerate(GRID):
+            locus = []
+            for (database, element_type, own), (identity, coverage) in zip(calls_,
+                                                                          (place, (92.0, 85.0))):
+                needed = ((min(own or 90.0, settings.gene_identity or 100.0),
+                           settings.resolved("partial_coverage")) if database == "protein" else
+                          (settings.cutoff(database, "identity")[0],
+                           settings.cutoff(database, "coverage")[0]))
+                if identity < needed[0] or coverage < needed[1]:
+                    continue
+                hit = _hit("g", database, "gene", start=1, end=900, contig=str(i),
+                           identity=identity, coverage=coverage, element_type=element_type,
+                           method="BLASTX" if database == "protein" else "BLASTN",
+                           primary=not locus, resolution="COMPLETE" if
+                           coverage >= thresholds.partial_coverage else "PARTIAL")
+                hit.rule_identity = own
+                locus.append(hit)
+            hits += locus
+        result = SampleResult(sample="g", hits=hits)
+        result.hydra_win_bar = settings.bar()
+        cat = {"AMR": excel.AMR, "STRESS": excel.STRESS, "VIRULENCE": excel.VIRULENCE,
+               "PLASMID": excel.PLASMID}[calls_[0][1]]
+        rows = excel.amr_rows(result) if cat == excel.AMR else excel.category_rows(result, cat)
+        out[group] = {GRID[int(hit.sequence)] for hit in rows[0]}
+    return out
+
+
+def test_automatic_counts_what_the_table_says():
+    assert _counted_places(core.Settings(), AUTOMATIC) == {
+        group: {place for place in GRID if place[0] >= identity and place[1] >= coverage}
+        for group, (identity, coverage) in AUTOMATIC.items()}
+
+
+FIELDS = ("min_identity", "min_coverage", "gene_identity", "gene_coverage",
+          *((name, kind) for name in ("vfdb", "ecoli_vf", "plasmidfinder") for kind in (0, 1)))
+VALUES = (58.0, 72.0, 84.0, 90.0, 97.0)
+GROUPS = [group for group in AUTOMATIC if group[2] is None] + [
+    (("vfdb", "VIRULENCE", None), ("ecoli_vf", "VIRULENCE", None)),
+    (("ecoli_vf", "VIRULENCE", None), ("protein", "VIRULENCE", None))]
+
+
+def _settings(chosen):
+    plain, own = {}, {}
+    for name, value in chosen.items():
+        if isinstance(name, tuple):
+            own.setdefault(name[0], [None, None])[name[1]] = value
+        else:
+            plain[name] = value
+    return core.Settings(per_database={db: tuple(pair) for db, pair in own.items()}, **plain)
+
+
+@pytest.fixture(scope="module")
+def counted_for():
+    known = {}
+
+    def counted(chosen):
+        key = frozenset(chosen.items())
+        if key not in known:
+            known[key] = _counted_places(_settings(chosen), GROUPS)
+        return known[key]
+    return counted
+
+
+#: Nothing else set, or one other setting.
+OTHERS = [{}, *({name: value} for name in FIELDS for value in (72.0, 90.0, 97.0))]
+
+
+@pytest.mark.parametrize("name", FIELDS, ids=str)
+def test_lowering_a_setting_never_removes_a_call(counted_for, name):
+    for other in OTHERS:
+        if name in other:
+            continue
+        steps = [counted_for({**other, name: value}) for value in VALUES]
+        for value, lower, higher in zip(VALUES, steps, steps[1:]):
+            for group in GROUPS:
+                assert higher[group] <= lower[group], (other, name, value, group)
+        # Automatic is at least 60% coverage and 80% identity in every search, and 90% in the
+        # counting rule: a value below that counts whatever Automatic counts.
+        loosest = steps[0 if name == "min_coverage" or name[1] == 1 else 1]
+        for group in GROUPS:
+            assert counted_for(other)[group] <= loosest[group], (other, name, group)
+            if str(name).startswith("gene_"):
+                assert counted_for(other)[group] <= steps[2][group], (other, name, group)
+
+
+@pytest.mark.parametrize("name", [name for name in FIELDS if isinstance(name, tuple)], ids=str)
+def test_a_cutoff_for_one_database_changes_no_other_databases_calls(counted_for, name):
+    for other in OTHERS:
+        for value in VALUES:
+            changed, before = counted_for({**other, name: value}), counted_for(other)
+            for group in GROUPS:
+                if name[0] not in str(group):
+                    assert changed[group] == before[group], (other, name, value, group)
+
+
+# ---- the counting rule states the figures of virulence genes and plasmids ------------------------------------
+@pytest.mark.parametrize("settings, virulence, plasmids", [
+    ({}, ">= 80% identity over >= 80% of the reference,", ">= 95% identity over >= 60%"),
+    (dict(per_database={"vfdb": (98.0, None)}),
+     ">= 80% identity over >= 80% of the reference (vfdb: >= 98% identity over >= 80% of the "
+     "reference),", ">= 95% identity over >= 60%"),
+    (dict(per_database={"plasmidfinder": (80.0, 70.0)}),
+     ">= 80% identity over >= 80% of the reference,", ">= 80% identity over >= 70%"),
+    (dict(min_identity=85.0), ">= 80% identity over >= 80% of the reference (ncbi, card, "
+     "resfinder, argannot, megares, vfdb, ecoli_vf: >= 85% identity over >= 80% of the "
+     "reference),", ">= 85% identity over >= 60%"),
+    (dict(gene_identity=97.0, gene_coverage=75.0),
+     ">= 97% identity over >= 75% of the reference,", ">= 97% identity over >= 60%")])
+def test_the_rule_states_what_virulence_genes_and_plasmids_need(tmp_path, settings, virulence,
+                                                                plasmids):
+    settings = core.Settings(**settings)
+    result = _result("g")
+    result.hydra_win_bar = settings.bar()
+    said = _summary(_genome(tmp_path, result))["Confident call"]
+    assert said == calls.rule_text(settings.bar())
+    assert f"Virulence genes need {virulence} plasmid replicons {plasmids} of the reference," \
+        in said
+    assert "an AMR gene counts" in said or "An AMR gene counts" in said
+
+
+def test_the_figures_of_the_rule_come_from_the_table(monkeypatch):
+    monkeypatch.setitem(calls.TOOL_BARS, excel.PLASMID, (71.0, 62.0, "x"))
+    assert "plasmid replicons >= 71% identity over >= 62%" in calls.rule_text()
+
+
+# ---- text that a workbook cannot hold -----------------------------------------------------------------------------
+@pytest.mark.parametrize("odd, shown", [
+    ("caf\udce9", "caf\ufffd"), ("a\ufffeb", "a\ufffdb"), ("a\x01\x0b\x1fb", "ab")],
+    ids=["undecodable", "noncharacter", "control"])
+def test_odd_text_anywhere_makes_a_sound_workbook(tmp_path, odd, shown):
+    result = _typed(odd, "Staphylococcus aureus", "saureus", spa=odd)
+    result.inputs = [f"/data/{odd}/contigs.fasta"]
+    result.species.evidence = result.mlst.note = result.typing[0].note = odd
+    result.mlst.scheme, result.mlst.sequence_type = odd, odd
+    result.warnings = [odd]
+    result.hits = [
+        _hit(odd, "protein", odd, start=1, end=900, contig=odd, method="EXACTX", drug_class=odd),
+        _hit(odd, "card", odd + "2", start=1, end=900, contig=odd, primary=False),
+        _hit(odd, "vfdb", odd, start=2000, end=2900, contig=odd, element_type="VIRULENCE"),
+        _mutation(odd, odd, odd, odd)]
+    info = excel.RunInfo(app_version=odd, date=odd, databases=odd, notes=odd,
+                         settings={odd: odd}, missing_analyses={odd: odd})
+    genome = tmp_path / "genome.xlsx"
+    excel.write_genome_workbook(result, genome, info, databases=("protein", "card"))
+    cumulative = tmp_path / "cumulative.xlsx"
+    excel.write_cumulative_workbook([result, _result("g2")], cumulative, info)
+    for path in (genome, cumulative):
+        with zipfile.ZipFile(path) as book:
+            for name in book.namelist():
+                ElementTree.fromstring(book.read(name))             # every part can be read
+    assert _summary(load_workbook(genome))["Input file"] == f"/data/{shown}/contigs.fasta"
+    assert _table(load_workbook(cumulative)["Summary"])[0]["Assembly"] == shown
+
+
+# ---- the cumulative Summary and Typing_matrix agree on what was not determined --------------------------------------
+def test_the_cumulative_summary_leaves_no_failed_typing_blank(tmp_path):
+    column = "Staphylococcus aureus: spa type (Ridom)"
+    typed = _typed("SA1", "Staphylococcus aureus", "saureus", spa="t008")
+    others = [_untyped("SA2", FAILED), _untyped("SA3", SKIPPED),
+              _untyped("KP1", "", "Klebsiella pneumoniae")]
+    wb = _cumulative(tmp_path, typed, *others)
+    shown = {r["Assembly"]: r[column] for r in _table(wb["Summary"])}
+    assert shown == {"SA1": "t008", "SA2": "not determined", "SA3": "not determined",
+                     "KP1": None}
+    ws = wb["Typing_matrix"]
+    assert shown == {ws.cell(row=r, column=1).value: ws.cell(row=r, column=5).value or None
+                     for r in range(3, 7)}

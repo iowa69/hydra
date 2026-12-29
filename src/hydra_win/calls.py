@@ -36,6 +36,7 @@ from dataclasses import dataclass, field, replace
 from typing import Sequence
 
 from hydra_amr.config import Thresholds
+from hydra_amr.db.registry import DATABASES
 from hydra_amr.records import Hit
 
 #: The confident-call bar (percent). See the module docstring for where each
@@ -87,6 +88,49 @@ class Bar:
 AUTOMATIC = Bar()
 
 
+#: The workbook's categories whose own source tool says what counts as a call. AMR
+#: and stress genes come from AMRFinderPlus and keep its curated per-family rules;
+#: VFDB is normally run through abricate, and PlasmidFinder publishes its own
+#: defaults. Both are the figures tabulated in docs/how-it-works.md.
+VIRULENCE = "Virulence"
+PLASMID = "Plasmid"
+TOOL_BARS = {
+    VIRULENCE: (80.0, 80.0, "abricate"),  # abricate, the usual way VFDB is run
+    PLASMID: (95.0, 60.0, "PlasmidFinder"),  # PlasmidFinder's own web defaults
+}
+
+
+def tool_bar(cat: str, bar: Bar, database: str = "") -> Bar:
+    """*bar* as it applies to a call of *cat* that *database* makes: on Automatic,
+    that category's own tool rule.
+
+    Judging a plasmid replicon against AMRFinderPlus's 90% coverage made
+    HYDRA-Win stricter than PlasmidFinder itself, which asks 60%, so a real
+    IncHI2A replicon that PlasmidFinder reports fell to the to-check list.
+    Automatic is meant to match what each catalogue's own tool would say. A
+    value the user sets is theirs: a search cut-off replaces the tool's figure for
+    the database it was set for, and the counting rule replaces both in every
+    category. Only a counted-gene identity or coverage below the usual 90%, set to
+    count more, never raises the figure of a category that asks for less.
+    """
+    if cat not in TOOL_BARS:
+        return bar
+    identity, coverage, source = TOOL_BARS[cat]
+    own_identity, own_coverage = bar.searched.get(database, (None, None))
+    if own_identity is not None:
+        identity, source = own_identity, "user"
+    if own_coverage is not None:
+        coverage = own_coverage
+    if bar.identity is not None and (bar.identity >= CONFIDENT_IDENTITY
+                                     or bar.identity < identity):
+        identity, source = bar.identity, "user"
+    if ((bar.coverage_set or bar.coverage != CONFIDENT_COVERAGE)
+            and (bar.coverage >= CONFIDENT_COVERAGE or bar.coverage < coverage)):
+        coverage = bar.coverage
+    return replace(bar, identity=identity, identity_source=source, coverage=coverage,
+                   partial_counts=True)
+
+
 def bar_of(result) -> Bar:
     """The bar *result* was analysed with. It travels with the result, so a
     setting changed after a run cannot change what that run reported."""
@@ -121,13 +165,14 @@ def is_reported(hits: Sequence[Hit], bar: Bar = AUTOMATIC) -> bool:
     return bar.other_catalogues or reported_by_amrfinderplus(hits)
 
 
-RULE_TEXT = (f"a gene counts as detected only if one database at its locus matches it at "
+AMR_RULE_TEXT = (
+             f"an AMR gene counts as detected only if one database at its locus matches it at "
              f">= {CONFIDENT_IDENTITY:g}% identity over >= {CONFIDENT_COVERAGE:g}% of the "
              "reference gene, complete (not cut by a contig end, no internal stop codon, not "
              "split by inserted sequence). In "
              "the AMRFinderPlus protein search the identity is instead the curated cut-off "
              "NCBI sets for that gene family, where it sets one (98% for the aac(3) and dfrA "
-             "families, 85% for cfr), as AMRFinderPlus itself applies it. A gene is counted "
+             "families, 85% for cfr), as AMRFinderPlus itself applies it. It is counted "
              "only where the AMRFinderPlus protein search calls it too: a confident call "
              "that only other catalogues make (mostly chromosomal efflux pumps and "
              "regulators NCBI leaves out of AMRFinderPlus) is listed under 'other "
@@ -136,10 +181,30 @@ RULE_TEXT = (f"a gene counts as detected only if one database at its locus match
              "on this page: it is on the AMR_to_check sheet, and every hit stays on its sheet.")
 
 
+def _other_rules(bar: Bar) -> str:
+    """What stress genes, virulence genes and plasmids need, in words."""
+    def needs(cat: str, database: str = "") -> str:
+        own = tool_bar(cat, bar, database)
+        return f">= {own.identity:g}% identity over >= {own.coverage:g}% of the reference"
+
+    virulence = needs(VIRULENCE)
+    exceptions: dict[str, list[str]] = {}
+    for name in bar.searched:  # databases of resistance genes hold a few virulence genes too
+        if DATABASES[name].element_type in ("AMR", "VIRULENCE") \
+                and needs(VIRULENCE, name) != virulence:
+            exceptions.setdefault(needs(VIRULENCE, name), []).append(name)
+    virulence += "".join(f" ({', '.join(names)}: {figures})"
+                         for figures, names in exceptions.items())
+    return (" Stress genes are counted by the same rule; those left out are on the AMR_to_check "
+            f"sheet. Virulence genes need {virulence}, plasmid replicons "
+            f"{needs(PLASMID, 'plasmidfinder')}, whichever database calls them, complete or "
+            "not, but not cut by a contig end, split or with an internal stop codon.")
+
+
 def rule_text(bar: Bar = AUTOMATIC) -> str:
     """The counting rule in words, for the workbooks."""
-    if replace(bar, searched={}) == AUTOMATIC:  # the search has its own rows on the Summary
-        return RULE_TEXT
+    if replace(bar, searched={}) == AUTOMATIC:  # a search cut-off changes no AMR gene's rule
+        return AMR_RULE_TEXT + _other_rules(bar)
     identity = (f">= {bar.identity:g}% identity (set by user, replacing NCBI's cut-off for "
                 "each gene family)" if bar.identity is not None else
                 f"the identity NCBI curates for its gene family, or >= {CONFIDENT_IDENTITY:g}% "
@@ -151,12 +216,15 @@ def rule_text(bar: Bar = AUTOMATIC) -> str:
            "AMRFinderPlus protein search calls too)" if bar.other_catalogues else
            "and only where the AMRFinderPlus protein search calls it too; the others are "
            "listed under 'other catalogues only'")
-    return (f"NOT the Automatic rule. A gene counts as detected if one database at its locus "
+    return (f"NOT the Automatic rule. An AMR gene counts as detected if one database at its locus "
             f"matches it at {identity}, over {coverage}, not cut by a contig end, with no "
             f"internal stop codon and not split by inserted sequence, {who}. Every other hit is "
             "listed under 'to check' with the reason"
             + ("" if bar.other_catalogues else ", or, if only other catalogues make it, on the "
-               "AMR_to_check sheet alone") + ". Every hit is on All_hits.")
+               "AMR_to_check sheet alone") + ". Every hit is on All_hits." + _other_rules(bar))
+
+
+RULE_TEXT = rule_text()
 
 
 @dataclass(frozen=True)
@@ -246,11 +314,13 @@ def _why_not(hit: Hit, bar: Bar) -> str:
             "this one")
 
 
-def judge(hits: Sequence[Hit], bar: Bar = AUTOMATIC) -> Verdict:
-    """Judge one locus from every call made on it; the first is the one shown."""
+def judge(hits: Sequence[Hit], bar: Bar = AUTOMATIC, cat: str = "") -> Verdict:
+    """Judge one locus of *cat* from every call made on it; the first is the one shown.
+    Each call is held to the bar of its own database (:func:`tool_bar`)."""
     if not hits:
         return Verdict(False, "no call")
     first = hits[0]
+    asked, bar = bar, tool_bar(cat, bar, first.database)
     if _clears(first, bar):
         return Verdict(True)
     if _contig_end(first) or inserted_bases(first) or first.resolution == "INTERNAL_STOP":
@@ -260,7 +330,7 @@ def judge(hits: Sequence[Hit], bar: Bar = AUTOMATIC) -> Verdict:
         # the protein search found: one nonsense mutation still reads 99.7%.
         return Verdict(False, _why_not(first, bar))
     for other in hits[1:]:
-        if _clears(other, bar):
+        if _clears(other, tool_bar(cat, asked, other.database)):
             return Verdict(True, evidence=(f"{other.database}: {_pct(other.identity_pct)}% "
                                            f"identity, {_pct(other.coverage_pct)}% coverage"))
     return Verdict(False, _why_not(first, bar))
