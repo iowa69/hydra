@@ -169,13 +169,14 @@ def smart_open(path: str | Path, mode: str = "rt"):
     """
     name = str(path)
     text = {"errors": "replace"} if "b" not in mode else {}
-    if name.endswith(".gz"):
+    packed = name.lower()  # Windows shows and keeps names like S1.FASTA.GZ
+    if packed.endswith(".gz"):
         return gzip.open(name, mode, **text)
-    if name.endswith(".bz2"):
+    if packed.endswith(".bz2"):
         import bz2  # noqa: PLC0415 - only needed for this suffix
 
         return bz2.open(name, mode, **text)
-    if name.endswith(".xz"):
+    if packed.endswith(".xz"):
         import lzma  # noqa: PLC0415 - only needed for this suffix
 
         return lzma.open(name, mode, **text)
