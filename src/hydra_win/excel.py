@@ -1365,13 +1365,14 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
     rows = []
     for result in results:
         typing = {(t.organism, t.scheme): t for t in result.typing}
+        not_run = _modules_not_run(result)
         counts = category_counts(result)
         row = [result.sample, result.species.name, result.species.confidence,
                result.mlst.scheme, mlst_text(result, missing), result.mlst.profile,
                typing_headline(result) or organism_typing_absence(result)]
         for key in typing_schemes:
             t = typing.get(key)
-            row.append("" if t is None else (
+            row.append(("not determined" if key[0] in not_run else "") if t is None else (
                 t.call if t.lineage in ("-", "", None) else f"{t.call} ({t.lineage})"))
         row += [_yes_no(result.scores.get(key, "")) for key in SCORE_LABELS]
         row += [counts[c] for c in COUNT_LABELS] + [len(amr_classes(result))]
@@ -1387,6 +1388,13 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
                 input_text(result)]
         rows.append([_clean(v) for v in row])
     return titles, rows
+
+
+def _modules_not_run(result: SampleResult) -> set[str]:
+    """The organisms whose module applies but was skipped or failed: a blank cell under
+    their schemes would read as a negative."""
+    return ({entry.title for entry in organisms.select(result.species, result.mlst)}
+            - {typing.organism for typing in result.typing})
 
 
 def _scheme_column(results: Sequence[SampleResult], organism: str, scheme: str) -> str:
@@ -1448,9 +1456,7 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
         ws.cell(row=row, column=3, value=result.mlst.sequence_type).border = CELL_BORDER
         ws.cell(row=row, column=4, value=typing_headline(result)
                 or organism_typing_absence(result)).border = CELL_BORDER
-        # Its module applies but was skipped or failed: blank would read as a negative.
-        not_run = ({entry.title for entry in organisms.select(result.species, result.mlst)}
-                   - {typing.organism for typing in result.typing})
+        not_run = _modules_not_run(result)
         for index, key in enumerate(columns):
             typing = cells.get(result.sample, {}).get(key)
             cell = ws.cell(row=row, column=first + index,

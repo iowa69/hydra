@@ -703,3 +703,18 @@ def test_odd_text_anywhere_makes_a_sound_workbook(tmp_path, odd, shown):
                 ElementTree.fromstring(book.read(name))             # every part can be read
     assert _summary(load_workbook(genome))["Input file"] == f"/data/{shown}/contigs.fasta"
     assert _table(load_workbook(cumulative)["Summary"])[0]["Assembly"] == shown
+
+
+# ---- the cumulative Summary and Typing_matrix agree on what was not determined --------------------------------------
+def test_the_cumulative_summary_leaves_no_failed_typing_blank(tmp_path):
+    column = "Staphylococcus aureus: spa type (Ridom)"
+    typed = _typed("SA1", "Staphylococcus aureus", "saureus", spa="t008")
+    others = [_untyped("SA2", FAILED), _untyped("SA3", SKIPPED),
+              _untyped("KP1", "", "Klebsiella pneumoniae")]
+    wb = _cumulative(tmp_path, typed, *others)
+    shown = {r["Assembly"]: r[column] for r in _table(wb["Summary"])}
+    assert shown == {"SA1": "t008", "SA2": "not determined", "SA3": "not determined",
+                     "KP1": None}
+    ws = wb["Typing_matrix"]
+    assert shown == {ws.cell(row=r, column=1).value: ws.cell(row=r, column=5).value or None
+                     for r in range(3, 7)}
