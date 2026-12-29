@@ -74,6 +74,11 @@ One release for every platform: the Windows application and the `hydra` command 
   Chinese or Japanese) does not work in the Linux window. Windows does not use that
   path. The reopen test runs on Windows in the release build, but the packaged
   program has not been opened and closed by hand on Windows.
+- **Five `hydra` switches were not confirmed by running them.** Every option is
+  read by the code that needs it, and the paired switches listed above were each
+  run both ways. `--report-synonymous`, `--auto-organism`, `--heteroresistance`,
+  `--reads-variants` and `--assemble` are not among them: no test input exercised
+  them, so they are untested rather than known to be broken.
 - **Clinical interpretation is not validated here.** The resistance calls rest
   on AMRFinderPlus and the WHO AWaRe Reserve list. They need checking against
   phenotypic results from your laboratory before they are used for decisions.
