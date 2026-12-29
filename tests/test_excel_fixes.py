@@ -682,7 +682,7 @@ def test_the_figures_of_the_rule_come_from_the_table(monkeypatch):
     ids=["undecodable", "noncharacter", "control"])
 def test_odd_text_anywhere_makes_a_sound_workbook(tmp_path, odd, shown):
     result = _typed(odd, "Staphylococcus aureus", "saureus", spa=odd)
-    result.inputs = [f"/data/{odd}/contigs.fasta"]
+    result.inputs = [str(tmp_path / odd / "contigs.fasta")]
     result.species.evidence = result.mlst.note = result.typing[0].note = odd
     result.mlst.scheme, result.mlst.sequence_type = odd, odd
     result.warnings = [odd]
@@ -701,7 +701,7 @@ def test_odd_text_anywhere_makes_a_sound_workbook(tmp_path, odd, shown):
         with zipfile.ZipFile(path) as book:
             for name in book.namelist():
                 ElementTree.fromstring(book.read(name))             # every part can be read
-    assert _summary(load_workbook(genome))["Input file"] == f"/data/{shown}/contigs.fasta"
+    assert _summary(load_workbook(genome))["Input file"] == str(tmp_path / shown / "contigs.fasta")
     assert _table(load_workbook(cumulative)["Summary"])[0]["Assembly"] == shown
 
 
