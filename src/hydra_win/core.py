@@ -1371,7 +1371,11 @@ def log_reserve_alerts(result: SampleResult) -> str:
     return them so the window can mark the row."""
     text = reserve_text(result)
     if text:
-        LOG.warning("%s: Reserve alerts: %s", result.sample, text)
+        # INFO, beside the other findings lines, not WARNING: a warning here means
+        # the run needs attention (a database missing, a report replaced), and an
+        # MRSA is not a problem with the run. The red Summary block and the tinted
+        # table row are what make the finding stand out.
+        LOG.info("%s: Reserve alerts: %s", result.sample, text)
     return text
 
 

@@ -75,6 +75,17 @@ EXPECT = {
                 # No organism typing module covers Klebsiella: its lineage
                 # schemes are the Kleborate ones, which the Typing sheet
                 # already carried before the modules existed.
+                # What the Reserve block must say, measured on this genome.
+                # blaKPC-2 is the carbapenemase; pmrB's frameshift and cirA's
+                # truncation are colistin and cefiderocol mechanisms; rmtB1 is a
+                # 16S methyltransferase, so plazomicin goes with the rest of the
+                # aminoglycosides. ompK35's loss raises the carbapenem MIC and is
+                # deliberately NOT a carbapenemase; fosA and oqxAB are chromosomal
+                # here and must raise nothing at all.
+                "reserve": {"Carbapenemase": "blaKPC-2",
+                            "Colistin (polymyxin B)": "pmrB_A21DfsTer16",
+                            "Cefiderocol": "cirA_N467MfsTer15",
+                            "Plazomicin": "rmtB1"},
                 "organism_typing": {}},
     "EC958": {"species": "Escherichia coli", "typing": {"ST achtman": "131"},
               "genes": ["blaCTX-M-15", "blaOXA-1"],
@@ -107,6 +118,10 @@ EXPECT = {
               # The nine the offline run has always required of this genome.
               "offline_databases": ("ncbi", "protein", "resfinder", "argannot", "megares",
                                     "vfdb", "ecoli_vf", "plasmidfinder", "ecoh"),
+              # ptsI_V25I is AMRFinderPlus's own fosfomycin mutation. Nothing
+              # else: an ST131 with CTX-M-15 threatens no Reserve agent, and the
+              # Gram-positive agents say nothing about an E. coli.
+              "reserve": {"Fosfomycin (IV)": "ptsI_V25I"},
               "headline": "ExPEC \u00b7 phylogroup B2"},
     "USA300": {"species": "Staphylococcus aureus", "st": "8",
                # SCCmec IVa carries mecA; the three small plasmids of FPR3757
@@ -114,6 +129,10 @@ EXPECT = {
                "genes": ["mecA", "erm(C)", "tet(K)"],
                "mutations": ["gyrA_S84L", "parC_S80Y"],
                "matrix": {"gyrA": "S84L"},
+               # mecA is why this isolate is on a Reserve agent in the first
+               # place. erm(C) is streptogramin B only and must NOT raise
+               # quinupristin-dalfopristin; fosB and mepA are chromosomal here.
+               "reserve": {"MRSA": "mecA", "Fosfomycin (IV)": "murA_G257D"},
                # USA300 FPR3757 (Diep 2006): ST8/CC8, spa t008, agr group I,
                # PVL positive, capsule serotype 5, immune evasion cluster type
                # B, ACME present, hlb interrupted by the Sa3int prophage.
@@ -481,6 +500,27 @@ def cmd_package(dist: Path, zip_path: Path) -> None:
     log(f"wrote {zip_path} ({zip_path.stat().st_size / 1e6:.1f} MB)")
 
 
+def check_reserve_block(genome: str, summary: dict, expect: dict) -> list[str]:
+    """The Reserve alerts of one genome: every agent that must fire, and no other.
+
+    The second half matters more. A flag that fires on an ordinary isolate of a
+    species stops being read, so this fails if the block names an agent these
+    reference genomes should not raise.
+    """
+    problems = []
+    found = {key: str(value) for key, value in summary.items()
+             if isinstance(value, str) and value.startswith("marker found")}
+    for agent, determinant in expect.items():
+        said = found.pop(agent, None)
+        if said is None:
+            problems.append(f"{genome}: no Reserve alert for {agent} ({determinant} expected)")
+        elif determinant not in said:
+            problems.append(f"{genome}: {agent} says {said!r}, expected {determinant}")
+    for agent, said in found.items():
+        problems.append(f"{genome}: unexpected Reserve alert {agent}: {said!r}")
+    return problems
+
+
 def _rows(ws, header_row=1):
     values = list(ws.iter_rows(min_row=header_row, values_only=True))
     header = values[0]
@@ -579,6 +619,7 @@ def assert_outputs(out: Path, genomes: dict[str, Path] | None = None) -> list[st
                             f"expected {expect['st']}")
         problems += check_typing_sheet(genome, wb, expect,
                                        expect.get("organism_typing", {}))
+        problems += check_reserve_block(genome, summary, expect.get("reserve", {}))
         if wb["Pivot"].max_row < 7:
             problems.append(f"{genome}: Pivot sheet has no loci")
         log(f"{genome}: {len(hits)} hits, {len(amr)} AMR rows, species "

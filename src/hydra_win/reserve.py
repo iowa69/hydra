@@ -73,6 +73,10 @@ class Agent:
     genes: tuple[str, ...] = ()
     #: Class/subclass tokens. A *point mutation* carrying one is a CHECK.
     tokens: tuple[str, ...] = ()
+    #: Fragments of a species name the agent is used against. Outside these the
+    #: column is clear: "genes only" under Daptomycin for an E. coli would be a
+    #: sentence about a drug nobody would give it, on every report.
+    applies_to: tuple[str, ...] = ()
     #: AMRFinderPlus taxgroups the mutation evidence exists for. Only consulted
     #: for an agent with no genes of its own, which is where a blank cell would
     #: otherwise assert a negative nobody tested.
@@ -92,6 +96,17 @@ class Flag:
 
 # The mutation taxgroups below are read from AMRProt-mutation.tsv as shipped;
 # test_reserve_guards.py checks them against the installed catalogue.
+#: The organisms each group of agents is used against, for Agent.applies_to.
+_GRAM_POSITIVE = ("Staphylococcus", "Enterococcus", "Streptococcus", "Listeria",
+                  "Clostridi", "Corynebacterium", "Bacillus")
+_ENTEROBACTERALES = ("Escherichia", "Klebsiella", "Enterobacter", "Citrobacter",
+                     "Serratia", "Proteus", "Providencia", "Morganella", "Salmonella",
+                     "Shigella", "Raoultella", "Hafnia", "Edwardsiella", "Yersinia")
+_GRAM_NEGATIVE = _ENTEROBACTERALES + ("Pseudomonas", "Acinetobacter", "Stenotrophomonas",
+                                      "Burkholderia", "Achromobacter", "Haemophilus",
+                                      "Neisseria", "Moraxella", "Vibrio", "Campylobacter",
+                                      "Aeromonas")
+
 _CEFIDEROCOL_TAXGROUPS = ("Acinetobacter_baumannii", "Escherichia",
                           "Klebsiella_pneumoniae", "Pseudomonas_aeruginosa")
 _BLI_TAXGROUPS = ("Enterobacter_cloacae", "Escherichia", "Klebsiella_pneumoniae",
@@ -124,6 +139,7 @@ AGENTS: tuple[Agent, ...] = (
           "rplV are ribosomal mutations",
           genes=(r"cfr", r"cfr\(\w\)", r"cfr-\w+", r"optrA", r"poxtA\d*(-\w+)?"),
           tokens=("LINEZOLID", "TEDIZOLID", "OXAZOLIDINONE"),
+          applies_to=_GRAM_POSITIVE,
           taxgroups=("Enterococcus_faecium", "Staphylococcus_aureus",
                      "Streptococcus_pneumoniae")),
     Agent("Daptomycin", "reserve",
@@ -131,6 +147,7 @@ AGENTS: tuple[Agent, ...] = (
           "every variant of these means non-susceptibility, so they are a check",
           genes=(r"drc[ABRS]",),
           tokens=("DAPTOMYCIN", "LIPOPEPTIDE"),
+          applies_to=_GRAM_POSITIVE,
           taxgroups=("Enterococcus_faecalis", "Enterococcus_faecium",
                      "Staphylococcus_aureus", "Streptococcus_pneumoniae")),
     Agent("Colistin (polymyxin B)", "reserve",
@@ -150,17 +167,20 @@ AGENTS: tuple[Agent, ...] = (
           "isolate look carbapenem-susceptible again",
           genes=(r"blaKPC-(21|27|31|35|62|160)", r"blaGES-55", r"blaCMY-219"),
           tokens=("AVIBACTAM",),
+          applies_to=_ENTEROBACTERALES + ("Pseudomonas",),
           taxgroups=_BLI_TAXGROUPS),
     Agent("Meropenem-vaborbactam (imipenem-relebactam)", "reserve",
           "WHO AWaRe Reserve. The newer boronate inhibitors; metallo-enzymes "
           "defeat them, and the catalogue marks the enzymes and mutations that do too",
           genes=(r"blaCMY-185", r"blaVEB-9"),
           tokens=("VABORBACTAM", "TANIBORBACTAM", "XERUBORBACTAM"),
+          applies_to=_ENTEROBACTERALES + ("Pseudomonas",),
           taxgroups=_BLI_TAXGROUPS),
     Agent("Cefiderocol", "reserve",
           "WHO AWaRe Reserve. Loss of the cirA/piuA iron transporters is the "
           "route that matters, so this rests on mutations rather than genes",
           tokens=("CEFIDEROCOL",),
+          applies_to=_GRAM_NEGATIVE,
           taxgroups=_CEFIDEROCOL_TAXGROUPS),
     Agent("Plazomicin", "reserve",
           "WHO AWaRe Reserve. The 16S methyltransferases (armA, rmtB and kin) "
@@ -294,6 +314,18 @@ def _carries(hit: Hit, tokens: Sequence[str]) -> bool:
     return any(token in label for token in tokens)
 
 
+def _elsewhere(agent: Agent, species: str) -> bool:
+    """Whether *species* is outside the organisms *agent* is used against.
+
+    Then the column is clear and says nothing: there is no silent negative in
+    declining to comment on daptomycin for an E. coli. An unidentified genome is
+    never "elsewhere" -- with no species there is nothing to rule the agent out.
+    """
+    if not agent.applies_to or not species or species == "unknown":
+        return False
+    return not any(fragment.lower() in species.lower() for fragment in agent.applies_to)
+
+
 def flags(result: SampleResult, counted: Sequence[Hit] = ()) -> list[Flag]:
     """One :class:`Flag` per agent, in :data:`AGENTS` order.
 
@@ -322,7 +354,8 @@ def flags(result: SampleResult, counted: Sequence[Hit] = ()) -> list[Flag]:
                     else mutation_hit.gene) or mutation_hit.gene
             out.append(Flag(agent.name, agent.kind, CHECK, name,
                             f"marker found, to confirm: {name}. {agent.about}."))
-        elif agent.taxgroups and organism not in agent.taxgroups:
+        elif agent.taxgroups and organism not in agent.taxgroups and not _elsewhere(
+                agent, species):
             short = agent.name.split(" (")[0]
             where = (f"the point-mutation data for {short} covers "
                      f"{', '.join(agent.taxgroups)}, and this genome was called "

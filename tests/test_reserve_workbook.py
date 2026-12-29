@@ -112,7 +112,8 @@ def test_every_agent_has_a_column_and_fires_only_where_it_should():
 def test_a_not_assessed_cell_says_so_rather_than_being_blank():
     titles, rows = excel.cumulative_summary_rows([_proteus()])
     assert rows[0][titles.index("Alert: Cefiderocol")] == "not assessed"
-    assert rows[0][titles.index("Alert: Daptomycin")] == "genes only"
+    # Daptomycin is not used against a Proteus, so its column says nothing at all.
+    assert rows[0][titles.index("Alert: Daptomycin")] == ""
     assert rows[0][titles.index("Alert: MRSA")] == ""
 
 
@@ -141,7 +142,7 @@ def test_a_not_assessed_cell_is_greyed_and_explains_itself(tmp_path):
 # ---------------------------------------------------------------- the run log
 def test_the_log_names_the_agent_and_its_determinant(caplog):
     from hydra_win import core
-    with caplog.at_level("WARNING", logger="hydra_win"):
+    with caplog.at_level("INFO", logger="hydra"):
         text = core.log_reserve_alerts(matrix._usa300(genes=("mecA",)))
     assert text == "MRSA (mecA)"
     assert "USA300: Reserve alerts: MRSA (mecA)" in caplog.text
@@ -149,6 +150,6 @@ def test_the_log_names_the_agent_and_its_determinant(caplog):
 
 def test_a_genome_with_nothing_to_flag_logs_nothing(caplog):
     from hydra_win import core
-    with caplog.at_level("WARNING", logger="hydra_win"):
+    with caplog.at_level("INFO", logger="hydra"):
         assert core.log_reserve_alerts(matrix._ec958(genes=("blaTEM-1",))) == ""
     assert "Reserve alerts" not in caplog.text

@@ -224,3 +224,34 @@ def test_the_class_and_subclass_are_not_run_together_into_a_token():
                subclass="AZITHROMYCIN/ERYTHROMYCIN/STREPTOGRAMIN B")
     flags = reserve.flags(_result("Streptococcus pneumoniae", "Streptococcus_pneumoniae"), [hit])
     assert ("Quinupristin-dalfopristin", "check") not in _fired(flags)
+
+
+# ---------------------------------------------------------------- what not to say
+@pytest.mark.parametrize("agent", ["Linezolid (tedizolid)", "Daptomycin"])
+def test_a_gram_positive_agent_says_nothing_about_a_gram_negative(agent):
+    """'Daptomycin: genes only' on every E. coli report is a sentence about a drug
+    nobody would give it. The column is clear instead."""
+    flags = reserve.flags(_result("Escherichia coli", "Escherichia"), [])
+    assert _levels(flags)[agent] == "clear"
+
+
+@pytest.mark.parametrize("agent", ["Cefiderocol",
+                                   "Ceftazidime-avibactam (aztreonam-avibactam)"])
+def test_a_gram_negative_agent_says_nothing_about_a_gram_positive(agent):
+    flags = reserve.flags(_result("Staphylococcus aureus", "Staphylococcus_aureus"), [])
+    assert _levels(flags)[agent] == "clear"
+
+
+def test_an_agent_still_speaks_up_inside_the_organisms_it_is_used_against():
+    flags = reserve.flags(_result("Enterococcus faecalis", "Enterococcus_faecalis"), [])
+    assert _levels(flags)["Linezolid (tedizolid)"] == "genes only"
+    flags = reserve.flags(_result("Proteus mirabilis", "Proteus"), [])
+    assert _levels(flags)["Cefiderocol"] == "not assessed"
+
+
+def test_an_unidentified_genome_rules_no_agent_out():
+    """With no species there is nothing to say the agent is irrelevant, so the
+    state stands rather than quietly becoming a clear result."""
+    flags = reserve.flags(_result("unknown", None), [])
+    assert _levels(flags)["Daptomycin"] == "genes only"
+    assert _levels(flags)["Cefiderocol"] == "not assessed"
