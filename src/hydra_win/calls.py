@@ -87,6 +87,48 @@ class Bar:
 AUTOMATIC = Bar()
 
 
+#: The workbook's categories whose own source tool says what counts as a call. AMR
+#: and stress genes come from AMRFinderPlus and keep its curated per-family rules;
+#: VFDB is normally run through abricate, and PlasmidFinder publishes its own
+#: defaults. Both are the figures tabulated in docs/how-it-works.md.
+VIRULENCE = "Virulence"
+PLASMID = "Plasmid"
+TOOL_BARS = {
+    VIRULENCE: (80.0, 80.0, "abricate"),  # abricate, the usual way VFDB is run
+    PLASMID: (95.0, 60.0, "PlasmidFinder"),  # PlasmidFinder's own web defaults
+}
+
+
+def tool_bar(cat: str, bar: Bar, database: str = "") -> Bar:
+    """*bar* as it applies to a call of *cat* that *database* makes: on Automatic,
+    that category's own tool rule.
+
+    Judging a plasmid replicon against AMRFinderPlus's 90% coverage made
+    HYDRA-Win stricter than PlasmidFinder itself, which asks 60%, so a real
+    IncHI2A replicon that PlasmidFinder reports fell to the to-check list.
+    Automatic is meant to match what each catalogue's own tool would say. A
+    value the user sets is theirs: a search cut-off replaces the tool's figure for
+    the database it was set for, and the counting rule replaces both in every
+    category. Only a counted-gene coverage below the usual 90%, set to count more,
+    never raises the figure of a category that asks for less.
+    """
+    if cat not in TOOL_BARS:
+        return bar
+    identity, coverage, source = TOOL_BARS[cat]
+    own_identity, own_coverage = bar.searched.get(database, (None, None))
+    if own_identity is not None:
+        identity, source = own_identity, "user"
+    if own_coverage is not None:
+        coverage = own_coverage
+    if bar.identity is not None:
+        identity, source = bar.identity, "user"
+    if ((bar.coverage_set or bar.coverage != CONFIDENT_COVERAGE)
+            and (bar.coverage >= CONFIDENT_COVERAGE or bar.coverage < coverage)):
+        coverage = bar.coverage
+    return replace(bar, identity=identity, identity_source=source, coverage=coverage,
+                   partial_counts=True)
+
+
 def bar_of(result) -> Bar:
     """The bar *result* was analysed with. It travels with the result, so a
     setting changed after a run cannot change what that run reported."""
@@ -246,11 +288,13 @@ def _why_not(hit: Hit, bar: Bar) -> str:
             "this one")
 
 
-def judge(hits: Sequence[Hit], bar: Bar = AUTOMATIC) -> Verdict:
-    """Judge one locus from every call made on it; the first is the one shown."""
+def judge(hits: Sequence[Hit], bar: Bar = AUTOMATIC, cat: str = "") -> Verdict:
+    """Judge one locus of *cat* from every call made on it; the first is the one shown.
+    Each call is held to the bar of its own database (:func:`tool_bar`)."""
     if not hits:
         return Verdict(False, "no call")
     first = hits[0]
+    asked, bar = bar, tool_bar(cat, bar, first.database)
     if _clears(first, bar):
         return Verdict(True)
     if _contig_end(first) or inserted_bases(first) or first.resolution == "INTERNAL_STOP":
@@ -260,7 +304,7 @@ def judge(hits: Sequence[Hit], bar: Bar = AUTOMATIC) -> Verdict:
         # the protein search found: one nonsense mutation still reads 99.7%.
         return Verdict(False, _why_not(first, bar))
     for other in hits[1:]:
-        if _clears(other, bar):
+        if _clears(other, tool_bar(cat, asked, other.database)):
             return Verdict(True, evidence=(f"{other.database}: {_pct(other.identity_pct)}% "
                                            f"identity, {_pct(other.coverage_pct)}% coverage"))
     return Verdict(False, _why_not(first, bar))

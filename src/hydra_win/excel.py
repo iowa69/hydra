@@ -28,13 +28,14 @@ from hydra_amr.typing.organisms import _hinf_nmen_common as capsule_wording
 from hydra_amr.typing.organisms import registry as organisms
 
 from . import calls as confidence
+from .calls import tool_bar
 
 # ---------------------------------------------------------------- categories
 AMR = "AMR"
 STRESS = "Stress"
 MUTATION = "Point mutation"
-VIRULENCE = "Virulence"
-PLASMID = "Plasmid"
+VIRULENCE = confidence.VIRULENCE
+PLASMID = confidence.PLASMID
 TYPING = "Typing"
 OTHER = "Other"
 CATEGORY_ORDER = (AMR, STRESS, MUTATION, VIRULENCE, PLASMID, TYPING, OTHER)
@@ -542,7 +543,7 @@ def amr_verdicts(hits: Sequence[Hit], bar: confidence.Bar = confidence.AUTOMATIC
             # found must not be outvoted by a nucleotide match made primary.
             shown = lc.shown
             out.append((lc, confidence.judge(
-                [shown] + [c for c in lc.calls if c is not shown], bar)))
+                [shown] + [c for c in lc.calls if c is not shown], bar, lc.category)))
     return out
 
 
@@ -577,51 +578,6 @@ def amr_rows(result: SampleResult) -> tuple[list[Hit], list[Hit], dict[int, str]
     return sort_hits(counted), sort_hits(check) + sort_hits(other), labels
 
 
-#: What each category's own source tool counts as a call. AMR and stress genes
-#: come from AMRFinderPlus and keep its curated per-family rules; VFDB is
-#: normally run through abricate, and PlasmidFinder publishes its own defaults.
-#: Both are the figures tabulated in docs/how-it-works.md.
-TOOL_BARS = {
-    VIRULENCE: (80.0, 80.0, "abricate"),  # abricate, the usual way VFDB is run
-    PLASMID: (95.0, 60.0, "PlasmidFinder"),  # PlasmidFinder's own web defaults
-}
-#: The database whose search cut-offs, where the user set them, replace those figures.
-TOOL_DATABASES = {VIRULENCE: "vfdb", PLASMID: "plasmidfinder"}
-
-
-def tool_bar(cat: str, bar: confidence.Bar) -> confidence.Bar:
-    """*bar* as it applies to *cat*: on Automatic, that category's own tool rule.
-
-    Judging a plasmid replicon against AMRFinderPlus's 90% coverage made
-    HYDRA-Win stricter than PlasmidFinder itself, which asks 60%, so a real
-    IncHI2A replicon that PlasmidFinder reports fell to the to-check list.
-    Automatic is meant to match what each catalogue's own tool would say. A
-    value the user sets is theirs, and still applies to every category: a search
-    cut-off replaces the tool's figure, and the counting rule replaces both. Only
-    a counted-gene coverage below the usual 90%, set to count more, never raises
-    the figure of a category that asks for less.
-    """
-    if cat not in TOOL_BARS:
-        return bar
-    identity, coverage, source = TOOL_BARS[cat]
-    own_identity, own_coverage = bar.searched.get(TOOL_DATABASES[cat], (None, None))
-    if own_identity is not None:
-        identity, source = own_identity, "user"
-    if own_coverage is not None:
-        coverage = own_coverage
-    if bar.coverage_set or bar.coverage != confidence.CONFIDENT_COVERAGE:
-        coverage = (bar.coverage if bar.coverage >= confidence.CONFIDENT_COVERAGE
-                    else min(bar.coverage, coverage))
-    set_by_user = bar.identity is not None
-    return replace(
-        bar,
-        identity=bar.identity if set_by_user else identity,
-        identity_source="user" if set_by_user else source,
-        coverage=coverage,
-        partial_counts=True,
-    )
-
-
 def category_rows(result: SampleResult, cat: str
                   ) -> tuple[list[Hit], list[Hit], dict[int, str]]:
     """(genes that clear the bar, genes that do not, id -> Confident call cell).
@@ -630,7 +586,7 @@ def category_rows(result: SampleResult, cat: str
     lists alive for as long as the labels: they are keyed by id().
     """
     counted, check, labels = [], [], {}
-    bar = tool_bar(cat, confidence.bar_of(result))
+    bar = confidence.bar_of(result)
     for locus, verdict in amr_verdicts(result.hits, bar, cats=(cat,)):
         row = replace(locus.shown, primary=True)
         labels[id(row)] = verdict_text(locus, verdict, bar)
@@ -1282,8 +1238,8 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             if cat != MUTATION and call.gene != p.gene:
                 cell.comment = _note(f"{name}: {call.gene}")
         tail_col = first_db + len(db_columns)
-        best = max(locus.calls, key=lambda h: (h.coverage_pct >= bar.coverage,
-                                               h.identity_pct))
+        best = max(locus.calls, key=lambda h: (
+            h.coverage_pct >= tool_bar(cat, bar, h.database).coverage, h.identity_pct))
         strand = p.strand or "+"
         where = f"{p.sequence}:{min(p.start, p.end)}-{max(p.start, p.end)} ({strand})"
         detail = mutation_detail(p) if cat == MUTATION else None

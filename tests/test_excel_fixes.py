@@ -455,3 +455,68 @@ def test_both_workbooks_give_the_full_path_of_each_assembly(tmp_path):
     rows = _table(_cumulative(tmp_path, *results)["Summary"])
     assert {r["Assembly"]: r["Input file"] for r in rows} == {r.sample: r.inputs[0]
                                                               for r in results}
+
+
+# ---- each virulence call is judged by the cut-off of its own database ------------------------------------
+def _hits_at(database, element_type, places, **kw):
+    """One hit of *database* at every (identity, coverage), each on a locus of its own."""
+    return [_hit("g", database, f"{database}-{identity:g}-{coverage:g}", start=2000 * i + 1,
+                 end=2000 * i + 900, contig=database, identity=identity, coverage=coverage,
+                 element_type=element_type, drug_class="",
+                 method="BLASTX" if database == "protein" else "BLASTN",
+                 resolution="COMPLETE" if coverage >= 90 else "PARTIAL")
+            for i, (identity, coverage) in enumerate(places)]
+
+
+@pytest.mark.parametrize("settings, counted", [
+    (dict(per_database={"vfdb": (98.0, None)}), {"protein", "ecoli_vf", "ncbi"}),
+    (dict(per_database={"vfdb": (None, 98.0)}), {"protein", "ecoli_vf", "ncbi"}),
+    (dict(per_database={"ecoli_vf": (98.0, None)}), {"protein", "vfdb", "ncbi"}),
+    # A cut-off for every nucleotide database is not one for the protein search.
+    (dict(min_identity=98.0), {"protein"}), (dict(min_coverage=98.0), {"protein"}),
+    (dict(gene_identity=98.0), set())])
+def test_a_cutoff_applies_to_the_calls_of_its_own_database_only(settings, counted):
+    result = _result("g")
+    result.hits = [hit for database in ("protein", "vfdb", "ecoli_vf", "ncbi")
+                   for hit in _hits_at(database, "VIRULENCE", [(96.0, 96.0)])]
+    result.hydra_win_bar = core.Settings(**settings).bar()
+    ok, check, labels = excel.category_rows(result, excel.VIRULENCE)
+    assert {hit.database for hit in ok} == counted
+    assert {hit.database for hit in check} == {"protein", "vfdb", "ecoli_vf", "ncbi"} - counted
+
+
+def test_a_cutoff_for_ecoli_vf_alone_counts():
+    settings = core.Settings(per_database={"ecoli_vf": (70.0, 50.0)})
+    [found] = _hits_at("ecoli_vf", "VIRULENCE", [(75.0, 55.0)])
+    assert _counted(excel.VIRULENCE, settings, found)
+    [other] = _hits_at("vfdb", "VIRULENCE", [(75.0, 55.0)])
+    assert not _counted(excel.VIRULENCE, settings, other)
+
+
+def test_the_reason_names_the_cutoff_the_call_was_held_to():
+    result = _result("g")
+    shared = dict(start=1, end=900, element_type="VIRULENCE", drug_class="")
+    result.hits = [_hit("g", "vfdb", "fepD", identity=79.0, **shared),
+                   _hit("g", "ecoli_vf", "fepD", identity=97.0, primary=False, **shared)]
+    result.hydra_win_bar = core.Settings(per_database={"ecoli_vf": (98.0, None)}).bar()
+    _, [row], labels = excel.category_rows(result, excel.VIRULENCE)
+    assert labels[id(row)] == "check: 79% identity, below the 80% abricate applies"
+    result.hydra_win_bar = core.Settings(per_database={"vfdb": (98.0, None)}).bar()
+    [row], _, labels = excel.category_rows(result, excel.VIRULENCE)
+    assert labels[id(row)] == "confident (ecoli_vf: 97% identity, 100% coverage)"
+
+
+def test_the_pivots_best_call_is_one_its_category_would_count(tmp_path):
+    result = _result("g")
+    shared = dict(contig="c1", start=1, end=900, element_type="VIRULENCE", drug_class="")
+    result.hits = [_hit("g", "vfdb", "iucA", identity=99.0, coverage=85.0, resolution="PARTIAL",
+                        **shared),                          # enough for a virulence gene (80%)
+                   _hit("g", "ecoli_vf", "iucA", identity=88.0, coverage=95.0, primary=False,
+                        **shared)]
+
+    def best():
+        [row] = _table(_genome(tmp_path, result)["Pivot"], header_row=5)
+        return row["Best identity (%)"], row["Coverage (%)"]
+    assert best() == (99, 85)
+    result.hydra_win_bar = core.Settings(per_database={"vfdb": (None, 90.0)}).bar()
+    assert best() == (88, 95)
