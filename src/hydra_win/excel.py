@@ -1298,14 +1298,14 @@ MATRICES = (
 
 def cumulative_summary_rows(results: Sequence[SampleResult],
                             missing: dict | None = None) -> tuple[list[str], list[list]]:
-    typing_schemes: list[str] = []
+    typing_schemes: list[tuple[str, str]] = []
     for result in results:
         for typing in result.typing:
-            if typing.scheme not in typing_schemes:
-                typing_schemes.append(typing.scheme)
+            if (typing.organism, typing.scheme) not in typing_schemes:
+                typing_schemes.append((typing.organism, typing.scheme))
     titles = (["Assembly", "Species", "Species confidence", "MLST scheme", "ST",
                "MLST profile", "Organism typing (headline)"]
-              + [_scheme_column(results, s) for s in typing_schemes]
+              + [_scheme_column(results, *key) for key in typing_schemes]
               + list(SCORE_LABELS.values())
               + [COUNT_LABELS[c] + " (n)" for c in COUNT_LABELS] + ["AMR drug classes (n)"]
               + ["AMR genes", TO_CHECK_TITLE, OTHER_TITLE, "Point mutations / disruptions",
@@ -1314,13 +1314,13 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
                  "Warnings"])
     rows = []
     for result in results:
-        typing = {t.scheme: t for t in result.typing}
+        typing = {(t.organism, t.scheme): t for t in result.typing}
         counts = category_counts(result)
         row = [result.sample, result.species.name, result.species.confidence,
                result.mlst.scheme, mlst_text(result, missing), result.mlst.profile,
                typing_headline(result) or "no organism module applies"]
-        for scheme in typing_schemes:
-            t = typing.get(scheme)
+        for key in typing_schemes:
+            t = typing.get(key)
             row.append("" if t is None else (
                 t.call if t.lineage in ("-", "", None) else f"{t.call} ({t.lineage})"))
         row += [_yes_no(result.scores.get(key, "")) for key in SCORE_LABELS]
@@ -1337,33 +1337,27 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
     return titles, rows
 
 
-def _scheme_column(results: Sequence[SampleResult], scheme: str) -> str:
+def _scheme_column(results: Sequence[SampleResult], organism: str, scheme: str) -> str:
     """A column title for one scheme, naming the organism when there is one.
 
     ``cps`` means a group B streptococcal serotype in one module and a
     meningococcal serogroup in another, and a batch may hold both, so the
     organism has to be part of the column title or the two merge.
     """
-    for result in results:
-        for typing in result.typing:
-            if typing.scheme == scheme:
-                if typing.organism:
-                    return f"{typing.organism}: {typing.heading}"
-                return typing.heading
-    return typing_label(scheme)
+    title = _scheme_title(results, organism, scheme)
+    return f"{organism}: {title}" if organism else title
 
 
 def typing_matrix_data(results: Sequence[SampleResult]):
-    """(columns, cells): columns are (organism, scheme); cells[sample][scheme]."""
-    cells: dict[str, dict[str, TypingResult]] = {}
-    columns: "OrderedDict[str, str]" = OrderedDict()
+    """(columns, cells): columns are (organism, scheme); cells[sample][organism, scheme]."""
+    cells: dict[str, dict[tuple[str, str], TypingResult]] = {}
+    columns: set[tuple[str, str]] = set()
     for result in results:
         per = cells.setdefault(result.sample, {})
         for typing in result.typing:
-            per[typing.scheme] = typing
-            columns.setdefault(typing.scheme, typing.organism or ANY_ORGANISM)
-    ordered = sorted(columns.items(),
-                     key=lambda kv: (kv[1] == ANY_ORGANISM, kv[1].lower(), kv[0].lower()))
+            per[typing.organism, typing.scheme] = typing
+            columns.add((typing.organism, typing.scheme))
+    ordered = sorted(columns, key=lambda key: (key[0] == "", key[0].lower(), key[1].lower()))
     return ordered, cells
 
 
@@ -1382,14 +1376,13 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
         ws.cell(row=1, column=c,
                 value="Typing matrix" if c == 1 else None).font = Font(bold=True)
         ws.cell(row=2, column=c, value=title)
-    for index, (scheme, organism) in enumerate(columns):
-        cell = ws.cell(row=1, column=first + index, value=organism)
+    for index, (organism, _scheme) in enumerate(columns):
+        cell = ws.cell(row=1, column=first + index, value=organism or ANY_ORGANISM)
         cell.alignment = Alignment(text_rotation=90, horizontal="center",
                                    vertical="bottom")
         cell.font = Font(bold=True, color="1F4E78")
         cell.fill = SECTION_FILL
-    _write_header(ws, 2, lead + [_scheme_title(results, scheme)
-                                 for scheme, _organism in columns])
+    _write_header(ws, 2, lead + [_scheme_title(results, *key) for key in columns])
     for index in range(len(columns)):
         ws.cell(row=2, column=first + index).alignment = Alignment(
             text_rotation=90, horizontal="center", vertical="bottom")
@@ -1403,8 +1396,8 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
         ws.cell(row=row, column=3, value=result.mlst.sequence_type).border = CELL_BORDER
         ws.cell(row=row, column=4,
                 value=typing_headline(result) or "-").border = CELL_BORDER
-        for index, (scheme, _organism) in enumerate(columns):
-            typing = cells.get(result.sample, {}).get(scheme)
+        for index, key in enumerate(columns):
+            typing = cells.get(result.sample, {}).get(key)
             cell = ws.cell(row=row, column=first + index,
                            value="" if typing is None else _clean(typing.call))
             cell.border = CELL_BORDER
@@ -1427,12 +1420,14 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
     return max(0, row - 2)
 
 
-def _scheme_title(results: Sequence[SampleResult], scheme: str) -> str:
-    for result in results:
-        for typing in result.typing:
-            if typing.scheme == scheme:
-                return typing.heading
-    return typing_label(scheme)
+def _scheme_title(results: Sequence[SampleResult], organism: str, scheme: str) -> str:
+    titles = {typing.heading for result in results for typing in result.typing
+              if (typing.organism, typing.scheme) == (organism, scheme)}
+    if len(titles) == 1:
+        return titles.pop()
+    # A group C/G emm type has a heading of its own, which must not head the
+    # emm types of the other genomes.
+    return organisms.SCHEME_TITLES.get(scheme, typing_label(scheme))
 
 
 def matrix_data(results: Sequence[SampleResult], cats: Sequence[str]):

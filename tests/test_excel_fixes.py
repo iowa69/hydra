@@ -5,8 +5,10 @@ from __future__ import annotations
 import pytest
 from openpyxl import load_workbook
 
+from hydra_amr.records import SampleResult, SpeciesCall, TypingResult
+from hydra_amr.typing.organisms import registry as organisms
 from hydra_win import calls, core, excel
-from test_excel import _hit, _result
+from test_excel import _hit, _result, _table
 
 
 def _genome(tmp_path, result, info=None):
@@ -83,3 +85,53 @@ def test_the_rule_text_knows_a_typed_90_from_automatic():
         core.Settings(gene_coverage=90.0).bar())
     # The search cut-offs do not change what a resistance gene needs.
     assert calls.rule_text(core.Settings(min_identity=85.0).bar()) == calls.RULE_TEXT
+
+
+# ---- B121, B95: one typing column per organism --------------------------------
+def _typed(name, species, key, **typed):
+    """A genome with these calls (scheme=call) from the organism module *key*."""
+    genus, _, rest = species.partition(" ")
+    result = SampleResult(sample=name, inputs=[f"{name}.fasta"])
+    result.species = SpeciesCall(name=species, genus=genus, species=rest)
+    result.typing = organisms.relabel([TypingResult(scheme=s, call=c) for s, c in typed.items()],
+                                      organism=species, key=key)
+    return result
+
+
+def _mixed():
+    return [_typed("GBS1", "Streptococcus agalactiae", "sagalactiae", cps="III"),
+            _typed("HI1", "Haemophilus influenzae", "hinfluenzae", mlst="103"),
+            _typed("NM1", "Neisseria meningitidis", "nmeningitidis", cps="B", mlst="11")]
+
+
+def test_no_organisms_call_is_under_another_organisms_heading(tmp_path):
+    wb = _cumulative(tmp_path, *_mixed())
+    rows = {r["Assembly"]: r for r in _table(wb["Summary"])}
+    typed = {name: {title: value for title, value in row.items()
+                    if ": " in title and value} for name, row in rows.items()}
+    assert {name: sorted(v.values()) for name, v in typed.items()} == {
+        "GBS1": ["III"], "HI1": ["103"], "NM1": ["11", "B"]}
+    for name, organism in (("GBS1", "Streptococcus agalactiae"),
+                           ("HI1", "Haemophilus influenzae"), ("NM1", "Neisseria meningitidis")):
+        assert all(title.startswith(organism + ": ") for title in typed[name]), typed[name]
+
+
+def test_the_typing_matrix_keeps_the_organisms_apart(tmp_path):
+    ws = _cumulative(tmp_path, *_mixed())["Typing_matrix"]
+    bands = [c.value for c in ws[1]][4:]
+    assert bands == ["Haemophilus influenzae", "Neisseria meningitidis",
+                     "Neisseria meningitidis", "Streptococcus agalactiae"]
+    cells = {ws.cell(row=r, column=1).value: [ws.cell(row=r, column=c).value or ""
+                                              for c in range(5, 9)] for r in range(3, 6)}
+    assert cells == {"GBS1": ["", "", "", "III"], "HI1": ["103", "", "", ""],
+                     "NM1": ["", "B", "11", ""]}
+
+
+def test_a_group_c_or_g_emm_type_does_not_name_the_column_of_the_others():
+    pyogenes = "Streptococcus pyogenes"
+    results = [_typed("A", pyogenes, "spyogenes", emm="stG485.0"),
+               _typed("B", pyogenes, "spyogenes", emm="emm1.0")]
+    assert "group C/G" in results[0].typing[0].heading
+    titles, _ = excel.cumulative_summary_rows(results)
+    [title] = [t for t in titles if t.startswith(pyogenes)]
+    assert "group C/G" not in title and "emm" in title
