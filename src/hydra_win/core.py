@@ -859,6 +859,15 @@ def _failed_lately(store: DatabaseStore) -> dict[str, dict]:
     return lately
 
 
+def _add_clinical_sketch(store: DatabaseStore) -> None:
+    try:
+        databases.install_clinical_sketch(store)
+    except OSError as exc:
+        # Without it species outside the Enterobacterales are named from
+        # their MLST scheme, as before: worth a warning, never a failed run.
+        LOG.warning("could not install the clinical species sketch: %s", exc)
+
+
 def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
                      retry: bool = True) -> dict[str, str]:
     """Download whatever first-launch database is missing. Returns failures.
@@ -879,17 +888,13 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
         # A run on slightly biased coverages is better than no run; the next
         # database download fixes it anyway.
         LOG.warning("could not repair the protein reference lengths: %s", exc)
-    try:
-        databases.install_clinical_sketch(store)
-    except OSError as exc:
-        # Without it species outside the Enterobacterales are named from
-        # their MLST scheme, as before: worth a warning, never a failed run.
-        LOG.warning("could not install the clinical species sketch: %s", exc)
     todo = databases.missing(store)
-    if todo:
-        reused = databases.adopt(store, todo, [r for r in runtime.legacy_db_roots()
-                                               if r != rt.db_root])
+    wanted = todo + [f"typing-{key}" for key in databases.organism_missing(store)]
+    if wanted:
+        reused = databases.adopt(store, wanted, [r for r in runtime.legacy_db_roots()
+                                                 if r != rt.db_root])
         todo = [name for name in todo if name not in reused]
+    _add_clinical_sketch(store)
     organism_todo = databases.organism_missing(store)
     if not todo and not organism_todo:
         return {}
@@ -913,6 +918,7 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
         LOG.info("first launch: downloading %d database(s): %s",
                  len(todo), ", ".join(todo))
         failures.update(databases.install(store, todo, progress=progress))
+        _add_clinical_sketch(store)  # the species database may just have arrived
     if organism_todo:
         # The organism typing data the zip may not carry: the Ridom spa
         # database, hicap's GPL-3.0 cap set and ShigEiFinder's gene sets. The
