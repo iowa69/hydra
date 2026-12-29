@@ -705,7 +705,7 @@ class App:
             self.out_var.set(chosen)
 
     def remove_selected(self) -> None:
-        if self.busy:
+        if self.busy and not self.db_work:
             return
         doomed = {int(iid[1:]) for iid in self.tree.selection()}
         self.files = [p for i, p in enumerate(self.files) if i not in doomed]
@@ -713,7 +713,7 @@ class App:
         self._refresh()
 
     def clear(self) -> None:
-        if self.busy:
+        if self.busy and not self.db_work:
             return
         self.files.clear()
         self.row_state.clear()
@@ -791,17 +791,16 @@ class App:
 
     def _update_buttons(self) -> None:
         n = len(self.files)
-        idle = "normal" if not self.busy else "disabled"
+        # Work on the databases uses neither the genomes nor the options: only Run waits for it.
+        free = not self.busy or bool(self.db_work)
+        idle = "normal" if free else "disabled"
         for button in (self.files_button, self.folder_button, self.browse_button,
                        self.settings_button):
             button.configure(state=idle)
-        if self.db_work:  # genomes can be added while the databases arrive
-            self.files_button.configure(state="normal")
-            self.folder_button.configure(state="normal")
-        self.clear_button.configure(state="normal" if n and not self.busy else "disabled")
+        self.clear_button.configure(state="normal" if n and free else "disabled")
         self.remove_button.configure(
-            state="normal" if self.tree.selection() and not self.busy else "disabled")
-        self.cumulative_check.configure(state="normal" if n > 1 and not self.busy else "disabled")
+            state="normal" if self.tree.selection() and free else "disabled")
+        self.cumulative_check.configure(state="normal" if n > 1 and free else "disabled")
         self.run_button.configure(state="normal" if n and not self.busy else "disabled")
 
     def table_snapshot(self) -> list[dict]:
@@ -814,7 +813,7 @@ class App:
 
     # ------------------------------------------------------------- settings
     def open_settings(self) -> SettingsDialog | None:
-        if self.busy:
+        if self.busy and not self.db_work:
             return None
         if self.settings_dialog is not None:
             self.settings_dialog.win.lift()
