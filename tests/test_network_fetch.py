@@ -327,20 +327,20 @@ def test_an_http_error_on_the_direct_route_is_retried(tmp_path, installed, net, 
 # ------------------------------------------------------ PowerShell's own words
 def test_an_accented_windows_error_is_readable(tmp_path, monkeypatch):
     text = "Exception lors de l'appel de « DownloadFile » : (407) Authentification proxy exigée"
-    real_run = subprocess.run
+    real_popen = subprocess.Popen
 
     def oem(name):                                      # the codec exists only on Windows
         return codecs.lookup("cp850") if name == "oem" else None
 
-    def run(command, **kwargs):
+    def popen(command, **kwargs):
         kwargs.pop("creationflags")
         kwargs.pop("env", None)
         script = f"import sys; sys.stderr.buffer.write({text.encode('cp850')!r}); sys.exit(1)"
-        return real_run([sys.executable, "-c", script], **kwargs)
+        return real_popen([sys.executable, "-c", script], **kwargs)
 
     if sys.platform != "win32":
         codecs.register(oem)
-    monkeypatch.setattr(netfetch.subprocess, "run", run)
+    monkeypatch.setattr(netfetch.subprocess, "Popen", popen)
     try:
         with pytest.raises(HydraError) as caught:
             netfetch._via_windows("http://db.example/f", tmp_path / "f")
