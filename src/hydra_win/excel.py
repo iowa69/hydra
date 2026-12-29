@@ -162,8 +162,7 @@ def _clean(value):
 
 def _note(text: str) -> Comment:
     """A cell note in a box as large as its text: Excel hides what does not fit."""
-    lines = sum(len(textwrap.wrap(line, 48)) or 1 for line in text.split("\n"))
-    return Comment(text, "HYDRA-Win", width=320, height=20 + 16 * lines)
+    return Comment(text, "HYDRA-Win", width=320, height=20 + 16 * _lines(text, 48))
 
 
 def _no_formulas(wb: Workbook) -> None:
