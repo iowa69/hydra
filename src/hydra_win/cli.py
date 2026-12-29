@@ -174,9 +174,9 @@ def build_parser() -> argparse.ArgumentParser:
                                .replace("%", "%%"))
     for flag, name, text in (
             ("--gene-identity", "gene_identity",
-             "%% identity a gene needs to be counted. Automatic, for resistance genes: NCBI's curated "
-             "cut-off for each gene family (50 to 99), 90 where it sets none. A value replaces "
-             "them all, as amrfinder -i does"),
+             "%% identity a gene needs to be counted. Automatic, for resistance genes: NCBI's "
+             "curated cut-off for each gene family (50 to 99), 90 where it sets none. A value "
+             "replaces them all, as amrfinder -i does"),
             ("--gene-coverage", "gene_coverage",
              "%% of the reference a gene needs to be counted (Automatic: 90 for resistance genes, "
              "less for virulence genes and plasmids)"),

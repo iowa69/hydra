@@ -49,15 +49,16 @@ and every sheet of both workbooks count an AMR gene only when it is a **confiden
   catalogue makes is listed under **AMR genes in other catalogues only (not counted)**,
   and its sheet row says `not counted: AMRFinderPlus does not report this gene`.
 
-Every other AMR hit of that search is listed under **AMR genes to check**, with the reason
-(`blaTEM-1 (partial: 72.4% of the reference gene)`). A weaker hit that only other catalogues
-make is not on the Summary. Whatever is not counted is on the **AMR_to_check** sheet, and
-every raw hit is on **All_hits**. A counted gene has one name everywhere, the one the AMRFinderPlus protein search gives it, whichever database's call
-is primary, and that search's finding is judged first: a stop codon it sees is not
+Every other AMR hit of that search is listed under **AMR genes to check**, with the
+reason (`blaTEM-1 (partial: 72.4% of the reference gene)`). A weaker hit that only other
+catalogues make is not on the Summary. Whatever is not counted is on the
+**AMR_to_check** sheet, and every raw hit is on **All_hits**. A counted gene has one
+name everywhere, the one the AMRFinderPlus protein search gives it, whichever database's
+call is primary, and that search's finding is judged first: a stop codon it sees is not
 outvoted by a nucleotide match. The resistance score, ESBL, carbapenemase and colistin
-rows rest on counted genes and established mutations only. A drug class is listed when a counted gene *or* an
-established point mutation is behind it, so `gyrA` S83I puts quinolones on the Summary
-with no *qnr* gene present.
+rows rest on counted genes and established mutations only. A drug class is listed when a
+counted gene *or* an established point mutation is behind it, so `gyrA` S83I puts
+quinolones on the Summary with no *qnr* gene present.
 
 ### Changing what counts, and how Automatic follows
 

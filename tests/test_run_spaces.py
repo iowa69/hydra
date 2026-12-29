@@ -104,7 +104,7 @@ def test_a_space_in_the_path_does_not_lose_the_organism_typing(run, tmp_path, fi
     assert result.workbooks == {name: tmp_path / "out" / name / f"{name}.xlsx"}
     summary = load_workbook(result.workbooks[name])["Summary"]
     assert summary["A1"].value == f"HYDRA-Win report: {name}"
-    assert ("Input file", path.name) in summary.iter_rows(max_col=2, values_only=True)
+    assert ("Input file", str(path)) in summary.iter_rows(max_col=2, values_only=True)
     assert not list((tmp_path / "work").iterdir())
 
 
