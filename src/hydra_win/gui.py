@@ -49,6 +49,9 @@ C = {
     "accent_disabled": "#a7cbd4", "select": "#d3eff5", "heading": "#f1f4f8",
     "ok": "#15803d", "fail": "#b91c1c", "queued": "#64748b",
     "warn_bg": "#fff6dc", "warn_border": "#efc04f", "warn_text": "#5c3d00",
+    # A Reserve alert needs a tint of its own: a renamed row wears warn_bg, and
+    # the two mean very different things.
+    "alert_bg": "#fde8e8",
     "footer": "#e2e8ef",
 }
 
@@ -532,6 +535,7 @@ class App:
         scroll.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("renamed", background=C["warn_bg"])
+        self.tree.tag_configure("alert", background=C["alert_bg"])
         self.tree.tag_configure("queued", foreground=C["queued"])
         self.tree.tag_configure("running", foreground=C["accent"])
         self.tree.tag_configure("done", foreground=C["text"])
@@ -1057,7 +1061,9 @@ class App:
         values[4:9] = [head.get("species", ""), head.get("mlst", ""),
                        head.get("typing", ""), head.get("amr", ""),
                        head.get("mutations", "")]
-        tags = [current.get("tag", "ready")] + (["renamed"] if genome.renamed else [])
+        tags = ([current.get("tag", "ready")]
+                + (["renamed"] if genome.renamed else [])
+                + (["alert"] if current.get("alert") else []))
         self.tree.item(iid, values=values, tags=tags)
 
     def _handle(self, event) -> None:
@@ -1089,6 +1095,7 @@ class App:
                 self._set_row(e.genome, status="Done" if saved else "Not saved",
                               tag="done" if saved else "failed",
                               headline=excel.headline(e.result, self.missing_dbs),
+                              alert=bool(core.reserve_text(e.result)),
                               workbook=e.workbook)
             elif e.status == "failed":
                 self._set_row(e.genome, status="Failed", tag="failed", error=e.error)

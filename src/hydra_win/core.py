@@ -31,7 +31,7 @@ from hydra_amr.typing.lineage import esbl_alleles
 from hydra_amr.utils import HydraError, cpu_count
 
 from . import (APP_NAME, REPO_URL, __version__, calls, databases, excel, mashlite, netfetch,
-               runtime, winsafe)
+               reserve, runtime, winsafe)
 
 LOG = logging.getLogger("hydra")
 
@@ -1360,6 +1360,21 @@ def _typing_text(result: SampleResult) -> str:
             or excel.organism_typing_absence(result))
 
 
+def reserve_text(result: SampleResult) -> str:
+    """The last-line antibiotics this genome's markers bear on, agent by agent."""
+    return "; ".join(f"{flag.agent} ({flag.determinant})"
+                     for flag in reserve.fired(result, excel.counted_hits(result)))
+
+
+def log_reserve_alerts(result: SampleResult) -> str:
+    """Put the Reserve alerts in the log, where the run can be read back, and
+    return them so the window can mark the row."""
+    text = reserve_text(result)
+    if text:
+        LOG.warning("%s: Reserve alerts: %s", result.sample, text)
+    return text
+
+
 def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, offline, progress,
              keep_temp, log_path, on_genome) -> AnalysisResult:
     def report(fraction, message):
@@ -1494,6 +1509,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
             LOG.info("%s: point mutations / disruptions: %s", result.sample,
                      "; ".join(excel.mutation_lines(result)) or "none")
             LOG.info("%s: organism typing: %s", result.sample, _typing_text(result))
+            log_reserve_alerts(result)
             notify(GenomeEvent(genome, "done", fraction=1.0, result=result,
                                workbook=workbooks.get(genome.name),
                                workbook_error=workbook_error))

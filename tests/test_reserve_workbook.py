@@ -136,3 +136,19 @@ def test_a_not_assessed_cell_is_greyed_and_explains_itself(tmp_path):
     cell = sheet.cell(row=2, column=[c.value for c in sheet[1]].index("Alert: Cefiderocol") + 1)
     assert cell.font.color.rgb.endswith("808080")
     assert "would not mean" in cell.comment.text
+
+
+# ---------------------------------------------------------------- the run log
+def test_the_log_names_the_agent_and_its_determinant(caplog):
+    from hydra_win import core
+    with caplog.at_level("WARNING", logger="hydra_win"):
+        text = core.log_reserve_alerts(matrix._usa300(genes=("mecA",)))
+    assert text == "MRSA (mecA)"
+    assert "USA300: Reserve alerts: MRSA (mecA)" in caplog.text
+
+
+def test_a_genome_with_nothing_to_flag_logs_nothing(caplog):
+    from hydra_win import core
+    with caplog.at_level("WARNING", logger="hydra_win"):
+        assert core.log_reserve_alerts(matrix._ec958(genes=("blaTEM-1",))) == ""
+    assert "Reserve alerts" not in caplog.text

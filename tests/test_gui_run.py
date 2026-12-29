@@ -38,6 +38,11 @@ def app(monkeypatch):
         {"name": "card", "title": "CARD", "route": "first launch", "installed": True,
          "missing": [], "error": "", "version": "1", "impact": ""}])
     monkeypatch.setattr(excel, "headline", lambda result, missing=None: {"species": result})
+    # Several table tests stand a plain string in for the result, because the table
+    # is their subject. Let the Reserve flags see a real one and pass the rest by.
+    monkeypatch.setattr(core, "reserve_text",
+                        lambda result, real=core.reserve_text:
+                        real(result) if hasattr(result, "hits") else "")
     log = logging.getLogger("hydra")
     handlers, propagate, level = list(log.handlers), log.propagate, log.level
     window = gui.App(root, check_db=False)
@@ -334,3 +339,23 @@ def test_options_without_cli_are_named_as_ignored(app, tmp_path):
     assert app.files == [fasta]                         # --out's value is not an input
     assert app.notice_text == (f"Ignored: --out {other}. Options only work together with "
                                "--cli.")
+
+
+def test_a_genome_whose_markers_threaten_a_reserve_agent_is_marked(app, tmp_path, monkeypatch):
+    """A tint of its own, not the one a renamed row wears: the two mean very
+    different things and a reader must be able to tell them apart."""
+    import test_excel_matrix as matrix
+    files = [assembly(tmp_path / "A.fasta"), assembly(tmp_path / "B.fasta")]
+    app.add_paths(files)
+    flagged = matrix._usa300(genes=("mecA",))
+    plain = matrix._ec958(genes=("blaTEM-1",))
+
+    def analyse(inputs, outdir, *, on_genome, **_kwargs):
+        on_genome(event(inputs[0], "done", result=flagged))
+        on_genome(event(inputs[1], "done", result=plain))
+        return result(list(inputs), outdir)
+
+    run(app, monkeypatch, tmp_path / "out", analyse)
+    rows = app.table_snapshot()
+    assert "alert" in rows[0]["tags"]
+    assert "alert" not in rows[1]["tags"]
