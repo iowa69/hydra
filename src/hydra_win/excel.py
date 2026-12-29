@@ -533,7 +533,7 @@ def verdict_text(locus: "Locus", verdict: confidence.Verdict,
     # VFDB and PlasmidFinder have no protein search behind them, so asking the
     # question of a virulence gene would label every one of them "not counted".
     if locus.category in (AMR, STRESS) and not confidence.is_reported(locus.calls, bar):
-        return confidence.NOT_COUNTED
+        return confidence.NOT_COUNTED + (f"; {verdict.reason}" if verdict.reason else "")
     if verdict.confident:
         return "confident" + (f" ({verdict.evidence})" if verdict.evidence else "")
     return f"check: {verdict.reason}"

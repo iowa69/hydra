@@ -131,8 +131,9 @@ RULE_TEXT = (f"a gene counts as detected only if one database at its locus match
              "only where the AMRFinderPlus protein search calls it too: a confident call "
              "that only other catalogues make (mostly chromosomal efflux pumps and "
              "regulators NCBI leaves out of AMRFinderPlus) is listed under 'other "
-             "catalogues only', not counted. Every other hit is listed under 'to check' "
-             "with the reason, and every hit stays on its sheet.")
+             "catalogues only', not counted. Every other hit of that search is listed under "
+             "'to check' with the reason. A weaker hit that only other catalogues make is not "
+             "on this page: it is on the AMR_to_check sheet, and every hit stays on its sheet.")
 
 
 def rule_text(bar: Bar = AUTOMATIC) -> str:
@@ -153,7 +154,9 @@ def rule_text(bar: Bar = AUTOMATIC) -> str:
     return (f"NOT the Automatic rule. A gene counts as detected if one database at its locus "
             f"matches it at {identity}, over {coverage}, not cut by a contig end, with no "
             f"internal stop codon and not split by inserted sequence, {who}. Every other hit is "
-            "listed under 'to check' with the reason, and every hit is on All_hits.")
+            "listed under 'to check' with the reason"
+            + ("" if bar.other_catalogues else ", or, if only other catalogues make it, on the "
+               "AMR_to_check sheet alone") + ". Every hit is on All_hits.")
 
 
 @dataclass(frozen=True)

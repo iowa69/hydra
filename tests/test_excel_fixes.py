@@ -357,3 +357,19 @@ def test_a_contig_end_cell_of_the_mutation_matrix_is_struck_through(tmp_path):
     cells = {ws.cell(row=3, column=c).value: ws.cell(row=4, column=c) for c in (5, 6)}
     assert "grey and struck through" in ws["A2"].value
     assert cells["mgrB"].font.strike and not cells["gyrA"].font.strike
+
+
+# ---- B163: where a weak hit of another catalogue is, and why it is weak ----------------------------
+def test_the_rule_says_where_a_weak_hit_of_another_catalogue_is(tmp_path):
+    result = _result("g")
+    result.hits.append(_hit("g", "ncbi", "blaNDM-1", start=70000, end=70813, identity=82.0))
+    wb = _genome(tmp_path, result)
+    summary = _summary(wb)
+    lists = [excel.TO_CHECK_TITLE, excel.OTHER_TITLE]
+    assert not any("blaNDM-1" in summary[f"{title} (names)"] for title in lists)
+    for settings in (core.Settings(), core.Settings(gene_identity=95.0)):
+        assert "AMR_to_check sheet" in calls.rule_text(settings.bar())
+    assert "AMR_to_check" not in calls.rule_text(core.Settings(count_other=True).bar())
+    row = {r["Gene"]: r for r in _table(wb["AMR_to_check"])}["blaNDM-1"]
+    assert row["Confident call"] == (f"{calls.NOT_COUNTED}; 82% identity: a related gene, "
+                                     "not necessarily this one")
