@@ -549,6 +549,8 @@ TOOL_BARS = {
     VIRULENCE: (80.0, 80.0, "abricate"),  # abricate, the usual way VFDB is run
     PLASMID: (95.0, 60.0, "PlasmidFinder"),  # PlasmidFinder's own web defaults
 }
+#: The database whose search cut-offs, where the user set them, replace those figures.
+TOOL_DATABASES = {VIRULENCE: "vfdb", PLASMID: "plasmidfinder"}
 
 
 def tool_bar(cat: str, bar: confidence.Bar) -> confidence.Bar:
@@ -558,18 +560,28 @@ def tool_bar(cat: str, bar: confidence.Bar) -> confidence.Bar:
     HYDRA-Win stricter than PlasmidFinder itself, which asks 60%, so a real
     IncHI2A replicon that PlasmidFinder reports fell to the to-check list.
     Automatic is meant to match what each catalogue's own tool would say. A
-    value the user sets is theirs, and still applies to every category.
+    value the user sets is theirs, and still applies to every category: a search
+    cut-off replaces the tool's figure, and the counting rule replaces both. Only
+    a counted-gene coverage below the usual 90%, set to count more, never raises
+    the figure of a category that asks for less.
     """
     if cat not in TOOL_BARS:
         return bar
     identity, coverage, source = TOOL_BARS[cat]
+    own_identity, own_coverage = bar.searched.get(TOOL_DATABASES[cat], (None, None))
+    if own_identity is not None:
+        identity, source = own_identity, "user"
+    if own_coverage is not None:
+        coverage = own_coverage
+    if bar.coverage_set or bar.coverage != confidence.CONFIDENT_COVERAGE:
+        coverage = (bar.coverage if bar.coverage >= confidence.CONFIDENT_COVERAGE
+                    else min(bar.coverage, coverage))
     set_by_user = bar.identity is not None
     return replace(
         bar,
         identity=bar.identity if set_by_user else identity,
         identity_source="user" if set_by_user else source,
-        coverage=(coverage if bar.coverage == confidence.CONFIDENT_COVERAGE
-                  else bar.coverage),
+        coverage=coverage,
         partial_counts=True,
     )
 

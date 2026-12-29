@@ -611,8 +611,16 @@ class Settings:
 
     def bar(self) -> calls.Bar:
         """What a gene must reach to be counted."""
+        searched = {}
+        for name in NUCLEOTIDE:
+            pair = tuple(value if source in ("own", "all") else None
+                         for value, source in (self.cutoff(name, "identity"),
+                                               self.cutoff(name, "coverage")))
+            if pair != (None, None):
+                searched[name] = pair
         return calls.Bar(identity=self.gene_identity, coverage=self.resolved("gene_coverage"),
-                         other_catalogues=self.count_other)
+                         other_catalogues=self.count_other,
+                         coverage_set=self.gene_coverage is not None, searched=searched)
 
     def thresholds(self) -> Thresholds:
         """The engine's thresholds; all Automatic, exactly upstream's own."""
