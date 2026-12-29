@@ -75,3 +75,17 @@ def test_the_suggested_percentage_is_accepted(value, hint):
 def test_nothing_is_suggested_that_would_be_refused(value):
     with pytest.raises(core.SettingsError, match="Enter 0, or a number above 1 and up to 100$"):
         core.parse_percent(value, "Minimum identity")
+
+
+# ---- a cut-off of 0% is a set value ------------------------------------------
+@pytest.mark.parametrize("name, text", [
+    ("gene_identity", "counted-gene identity"), ("gene_coverage", "counted-gene coverage"),
+    ("partial_coverage", "partial-gene coverage"), ("mutation_identity", "mutation identity"),
+    ("mutation_coverage", "mutation coverage")])
+def test_a_cutoff_of_zero_is_recorded(name, text):
+    flags = core.Settings.parse(**{name: "0"}).describe()["Equivalent upstream flags"]
+    assert flags.endswith(f"(upstream has no flag for: {text})")
+
+
+def test_automatic_settings_need_no_upstream_flag():
+    assert core.Settings().describe()["Equivalent upstream flags"] == "none (upstream defaults)"

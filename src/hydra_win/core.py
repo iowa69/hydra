@@ -722,6 +722,7 @@ class Settings:
                    else f"{self.threads} (set by user)")
         flags = " ".join(self.cli_flags()) or "none (upstream defaults)"
         # Upstream has no flag for these, so the line above would mislead alone.
+        # A cut-off of 0 is a set value, and equals False.
         beyond = [text for name, text in (
             ("gene_identity", "counted-gene identity"),
             ("gene_coverage", "counted-gene coverage"),
@@ -729,8 +730,8 @@ class Settings:
             ("partial_coverage", "partial-gene coverage"),
             ("mutation_identity", "mutation identity"),
             ("mutation_coverage", "mutation coverage"),
-            ("per_database", "cut-offs of single databases")) if getattr(self, name)
-            not in (None, False, {})]
+            ("per_database", "cut-offs of single databases"))
+            if (value := getattr(self, name)) is not None and value is not False and value != {}]
         if beyond:
             flags += f" (upstream has no flag for: {', '.join(beyond)})"
         rows = {"Minimum identity (%)": threshold(self.min_identity, "identity"),
