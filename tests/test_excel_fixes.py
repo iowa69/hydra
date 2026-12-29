@@ -255,3 +255,22 @@ def test_the_header_of_a_gene_covers_every_genomes_calls(tmp_path):
                      "nfxB": "colistin resistance\nquinolone resistance",
                      "ompK35": NOT_ESTABLISHED}
     assert ws.row_dimensions[2].height >= 15 * excel._lines(NOT_ESTABLISHED, 17)
+
+
+# ---- B98, B113, B124: genes the matrices leave out are listed with the reason ------
+def test_every_gene_left_out_of_a_matrix_is_on_the_to_check_sheet(tmp_path):
+    first, second = _result("g1"), _result("g2")
+    first.hits += [
+        _hit("g1", "protein", "merA", start=80000, end=81100, coverage=70.0, drug_class="MERCURY",
+             element_type="STRESS", method="PARTIALX", resolution="PARTIAL"),
+        _virulence("g1", coverage=65.0, resolution="PARTIAL"), _replicon("g1", identity=93.0)]
+    wb = _cumulative(tmp_path, first, second)
+    listed = {(r["Assembly"], r["Category"], r["Gene"]): r["Confident call"]
+              for r in _table(wb["AMR_to_check"])}
+    assert listed == {
+        ("g1", "Stress", "merA"): "check: partial: 70% of the reference gene",
+        ("g1", "Virulence", "iucA"): "check: partial: 65% of the reference gene",
+        ("g1", "Plasmid", "IncX3_1"): "check: 93% identity, below the 95% PlasmidFinder applies"}
+    for sheet, gene in (("AMR_matrix", "merA"), ("Virulence_matrix", "iucA"),
+                        ("Plasmids_matrix", "IncX3_1")):
+        assert gene not in [c.value for c in wb[sheet][2]]           # still not counted

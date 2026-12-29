@@ -1460,8 +1460,8 @@ def _scheme_title(results: Sequence[SampleResult], organism: str, scheme: str) -
 def matrix_data(results: Sequence[SampleResult], cats: Sequence[str]):
     """(columns, cells): columns are (drug class, gene); cells[sample][gene] = best hit.
 
-    AMR columns hold only the genes the Summary counts, under the same names;
-    the rest are on the AMR_to_check sheet.
+    The columns hold only the genes the Summary counts, under the same names;
+    the rest, of every category, are on the AMR_to_check sheet.
     """
     cells: dict[str, dict[str, Hit]] = {}
     classes: dict[str, str] = {}
@@ -1549,7 +1549,8 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
         ws.column_dimensions[get_column_letter(first + offset)].width = 5.5
     if not columns:
         ws.cell(row=3 + len(results), column=1,
-                value="No calls in this category for any assembly.").font = Font(italic=True)
+                value="No gene of this category is counted in any assembly. Any that were "
+                      "found but not counted are on AMR_to_check.").font = Font(italic=True)
     return len(columns)
 
 
@@ -1682,8 +1683,12 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
             for result in results:
                 _, left_out, own = amr_rows(result)
                 labels.update(own)
+                for cat in (STRESS, VIRULENCE, PLASMID):  # the other matrices leave genes out too
+                    _, check, own = category_rows(result, cat)
+                    labels.update(own)
+                    left_out += check
                 rows_left += [(hit, (result.sample,)) for hit in left_out]
-            write_hit_table(wb.create_sheet("AMR_to_check"), rows_left,
+            write_hit_table(wb.create_sheet("AMR_to_check"), rows_left, with_category=True,
                             leading=(("Assembly", None),), labels=labels)
 
     write_typing_matrix(wb.create_sheet("Typing_matrix"), results)
