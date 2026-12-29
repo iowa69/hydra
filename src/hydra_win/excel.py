@@ -1648,8 +1648,10 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
             cell.value = _clean("; ".join(change_text(h) for h in hits))
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             colours = {type_colour(h) for h in hits}
-            cell.fill = _fill(DISRUPTION_COLOUR if DISRUPTION_COLOUR in colours
-                              else next(iter(colours)))
+            # The strongest finding: grey, "not assessed", only if there is nothing else.
+            cell.fill = _fill(next(colour for colour in (
+                DISRUPTION_COLOUR, MUTATION_COLOUR, DIVERGENT_COLOUR, CONTIG_END_COLOUR)
+                if colour in colours))
             if all(type_colour(h) == CONTIG_END_COLOUR for h in hits):
                 cell.font = Font(italic=True, color="595959")
             cell.comment = _note(_clean("\n".join(mutation_summary(h) for h in hits)))

@@ -334,3 +334,16 @@ def test_stress_genes_are_not_among_the_amr_genes(tmp_path):
     assert row["Stress genes (biocide/metal/heat)"] == "merA"
     assert row["Stress genes (biocide/metal/heat) (n)"] == 1
     assert row["Point mutations / disruptions"].startswith("gyrA_S83I")
+
+
+# ---- B100: the colour of a cell with several kinds of call ------------------------------------
+def test_a_real_change_decides_the_colour_of_a_matrix_cell(tmp_path):
+    kinds = [("contig_end", excel.CONTIG_END_COLOUR), ("divergent", excel.DIVERGENT_COLOUR),
+             ("substitution", excel.MUTATION_COLOUR), ("disruption_stop", excel.DISRUPTION_COLOUR)]
+    # Every pair: a set of colours has no fixed order, so one pair could be right by chance.
+    for i, (weaker, _) in enumerate(kinds):
+        for stronger, colour in kinds[i + 1:]:
+            result = _mutated("g", _mutation("g", "ompK36", "D135DGD", "x", call_type=weaker),
+                              _mutation("g", "ompK36", "D135DGD", "x", call_type=stronger))
+            cell = _cumulative(tmp_path, result)["Mutations_matrix"]["E4"]
+            assert cell.fill.fgColor.rgb.endswith(colour), (weaker, stronger)
