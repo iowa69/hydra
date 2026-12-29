@@ -55,3 +55,23 @@ def test_the_row_is_as_before_where_no_database_stands_apart(tmp_path):
         in info.thresholds
     assert info.settings["Minimum identity (%)"] == (
         "85% (set by user; applies to every nucleotide database, replacing the database defaults)")
+
+
+# ---- a fraction is not taken for a percentage --------------------------------
+@pytest.mark.parametrize("value", ["1", "1.0", "1,0", "1%", 1, 1.0])
+def test_one_is_the_fraction_for_100_percent(value):
+    with pytest.raises(core.SettingsError, match="1 would mean 1%. For 100%, enter 100$"):
+        core.parse_percent(value, "Minimum identity")
+
+
+@pytest.mark.parametrize("value, hint", [("0.98", "98"), ("0.29", "29"), ("0.015", "1.5")])
+def test_the_suggested_percentage_is_accepted(value, hint):
+    with pytest.raises(core.SettingsError, match=f"For {hint}%, enter {hint}$"):
+        core.parse_percent(value, "Minimum identity")
+    assert core.parse_percent(hint, "Minimum identity") == float(hint)
+
+
+@pytest.mark.parametrize("value", ["0.01", "0.005", "0.01000001"])
+def test_nothing_is_suggested_that_would_be_refused(value):
+    with pytest.raises(core.SettingsError, match="Enter 0, or a number above 1 and up to 100$"):
+        core.parse_percent(value, "Minimum identity")

@@ -361,7 +361,10 @@ MAX_THREADS = 256
 
 
 def parse_percent(text, label: str) -> float | None:
-    """'' / 'Automatic' -> None, otherwise a number from 0 to 100 (upstream's range)."""
+    """'' / 'Automatic' -> None, otherwise a number from 0 to 100 (upstream's range).
+
+    Above 0, up to and including 1, it is taken for a fraction (1 is 100%) and refused.
+    """
     if text is None:
         return None
     if isinstance(text, (int, float)):
@@ -377,9 +380,11 @@ def parse_percent(text, label: str) -> float | None:
                                 f"(got {str(text).strip()!r})") from None
     if math.isnan(value) or not 0.0 <= value <= 100.0:
         raise SettingsError(f"{label} must be between 0 and 100% (got {value:g})")
-    if 0.0 < value < 1.0:
+    if 0.0 < value <= 1.0:
+        percent = f"{100 * value:g}"
         raise SettingsError(f"{label} is a percentage: {value:g} would mean {value:g}%. "
-                            f"For {100 * value:g}%, enter {100 * value:g}")
+                            + (f"For {percent}%, enter {percent}" if float(percent) > 1.0
+                               else "Enter 0, or a number above 1 and up to 100"))
     return value
 
 
