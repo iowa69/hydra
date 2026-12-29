@@ -1285,9 +1285,10 @@ class DatabasesDialog:
         self.tree.bind("<Configure>", lambda _e: app.root.after_idle(self._show_missing))
         self.detail = tk.Label(body, text="", font=f["small"], bg=C["card"], fg=C["text"],
                                justify="left", wraplength=int(760 * s))
-        self.detail.pack(anchor="w", pady=(int(8 * s), 0))
+        # Packed from the bottom, before the list: on a small screen the list gives way.
+        self.detail.pack(side="bottom", anchor="w", pady=(int(8 * s), 0), before=frame)
         buttons = tk.Frame(body, bg=C["card"])
-        buttons.pack(fill="x", pady=(int(10 * s), 0))
+        buttons.pack(side="bottom", fill="x", pady=(int(10 * s), 0), before=self.detail)
         self.retry_button = ttk.Button(buttons, text="Retry download", command=self.retry)
         self.retry_button.pack(side="left")
         self.import_button = ttk.Button(buttons, text="Import from folder…",
@@ -1301,9 +1302,13 @@ class DatabasesDialog:
         self.fill(self.rows)
         win.update_idletasks()
         root = app.root
-        x = root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2
-        y = root.winfo_rooty() + max(0, (root.winfo_height() - win.winfo_reqheight()) // 4)
-        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        left, top, right, bottom = _work_area(root)
+        bottom -= int(40 * s)      # the title bar
+        width = min(win.winfo_reqwidth(), right - left)
+        height = min(win.winfo_reqheight(), bottom - top)
+        x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+        y = root.winfo_rooty() + max(0, (root.winfo_height() - height) // 4)
+        win.geometry(f"{width}x{height}+{max(left, x)}+{max(top, min(y, bottom - height))}")
         win.deiconify()
         if app.quiet:
             win.attributes("-topmost", True)
