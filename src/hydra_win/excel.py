@@ -175,6 +175,25 @@ def _no_formulas(wb: Workbook) -> None:
                     cell.data_type = "s"
 
 
+#: What the engine advises when typing data is missing: commands HYDRA-Win has not got.
+_ENGINE_ADVICE = re.compile(
+    r"(?P<install>Install it with:\s+hydra db .*)"
+    r"|[Rr]un (?:the module's fetch\(\)(?: first)?|the \w+ fetch step|'hydra db [^']*')"
+    r"(?: or 'hydra db [^']*')?"
+    r"|(?<=\()hydra db [^)]*(?=\))", re.DOTALL)
+APP_ADVICE = "open Databases… and use Retry download or Import from folder"
+#: The folder or file it names before that advice, which says nothing to a user.
+_ENGINE_PATH = re.compile(
+    r" (?:\(|under |at )(?:[A-Za-z]:)?[\\/][^;]*?(?=, so the |; " + APP_ADVICE + ")")
+
+
+def app_advice(text: str) -> str:
+    """A caveat or warning of the engine, with advice that can be followed in HYDRA-Win."""
+    advised = _ENGINE_ADVICE.sub(
+        lambda found: ("To install it, " if found["install"] else "") + APP_ADVICE, text or "")
+    return text if advised == text else _ENGINE_PATH.sub("", advised)
+
+
 # ---------------------------------------------------------------- hit tables
 HIT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("Contig", "sequence"),
@@ -930,7 +949,7 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
     for key, title in QC_LABELS.items():
         if key in result.qc:
             row = _kv(ws, row, title, result.qc[key])
-    row = _kv(ws, row, "Warnings", "; ".join(result.warnings) or "none")
+    row = _kv(ws, row, "Warnings", "; ".join(map(app_advice, result.warnings)) or "none")
 
     row += 1
     row = _section(ws, row, "Settings used")
@@ -1030,7 +1049,7 @@ def typing_rows(result: SampleResult) -> list[list]:
     for typing in organism_first:
         kind = "Organism typing" if typing.organism else "Lineage / element typing"
         rows.append([kind, typing.organism or ANY_ORGANISM, typing.heading, typing.call,
-                     typing.lineage, typing.loci, evidence_text(typing), typing.note,
+                     typing.lineage, typing.loci, evidence_text(typing), app_advice(typing.note),
                      "", None, None, "", None, None])
     for hit in sort_hits(h for h in result.hits if category(h) == TYPING):
         rows.append(["Serotype locus", "-", hit.database, hit.gene, hit.product, "",
@@ -1378,7 +1397,7 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
                 ", ".join(primary_genes(result, VIRULENCE)),
                 ", ".join(primary_genes(result, PLASMID))]
         row += [result.qc.get("contigs"), result.qc.get("total_length"), result.qc.get("n50"),
-                result.qc.get("gc_percent"), "; ".join(result.warnings)]
+                result.qc.get("gc_percent"), "; ".join(map(app_advice, result.warnings))]
         rows.append([_clean(v) for v in row])
     return titles, rows
 
@@ -1460,7 +1479,7 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
             elif is_not_assessed(typing.call):
                 cell.font = NOT_CONFIRMED_FONT
             if typing.note:
-                cell.comment = _note(typing.note[:2000])
+                cell.comment = _note(app_advice(typing.note)[:2000])
     if not columns:
         ws.cell(row=row + 2, column=1,
                 value="No typing scheme applied to any assembly in this run.")

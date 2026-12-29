@@ -373,3 +373,49 @@ def test_the_rule_says_where_a_weak_hit_of_another_catalogue_is(tmp_path):
     row = {r["Gene"]: r for r in _table(wb["AMR_to_check"])}["blaNDM-1"]
     assert row["Confident call"] == (f"{calls.NOT_COUNTED}; 82% identity: a related gene, "
                                      "not necessarily this one")
+
+
+# ---- B164: the remedy for missing typing data is one HYDRA-Win has -----------------------------------
+ADVICE = "open Databases… and use Retry download or Import from folder"
+
+
+@pytest.mark.parametrize("engine, shown", [
+    ("cap reference data missing; run 'hydra db download hinfluenzae'",
+     f"cap reference data missing; {ADVICE}"),
+    ("MLST data missing; run 'hydra db download typing-hinfluenzae', or install Hydra's pubmlst "
+     "database so the loci are typed once",
+     f"MLST data missing; {ADVICE}, or install Hydra's pubmlst database so the loci are typed once"),
+    ("the Ridom spa repeat and type files are not installed; run the saureus fetch step",
+     f"the Ridom spa repeat and type files are not installed; {ADVICE}"),
+    (r"the S. aureus marker panel is not installed at C:\Users\Jo (lab)\db\markers.fna; run the "
+     "saureus fetch step", f"the S. aureus marker panel is not installed; {ADVICE}"),
+    ("ecoli typing: the ShigEiFinder set is not installed (/home/x/db/ecoli/genes.fasta); run the "
+     "module's fetch() or 'hydra db download typing-ecoli'",
+     f"ecoli typing: the ShigEiFinder set is not installed; {ADVICE}"),
+    ("the CDC target set is not installed under D:/db/sagalactiae, so the islands are detected but "
+     "not named; run the module's fetch() first",
+     f"the CDC target set is not installed, so the islands are detected but not named; {ADVICE}"),
+    ("Install the pubmlst database (hydra db download pubmlst) so the seven loci are typed once",
+     f"Install the pubmlst database ({ADVICE}) so the seven loci are typed once"),
+    ("Staphylococcus aureus typing skipped: its database is not installed. Install it with:  "
+     "hydra db download typing-saureus", "Staphylococcus aureus typing skipped: its database is "
+     f"not installed. To install it, {ADVICE}"),
+    ("spa types are read at contig_1/2; run lengths are kept",
+     "spa types are read at contig_1/2; run lengths are kept"), ("", "")])
+def test_the_advice_of_the_engine_becomes_the_apps(engine, shown):
+    assert excel.app_advice(engine) == shown
+
+
+def test_no_sheet_names_a_command_hydra_win_has_not_got(tmp_path):
+    result = _typed("SA1", "Staphylococcus aureus", "saureus", spa="not determined")
+    result.typing[0].note = "the spa files are not installed; run the saureus fetch step"
+    result.warnings = ["Staphylococcus aureus typing skipped: its database is not installed. "
+                       "Install it with:  hydra db download typing-saureus"]
+    genome, cumulative = _genome(tmp_path, result), _cumulative(tmp_path, result, _result("g2"))
+    assert ADVICE in _summary(genome)["Warnings"]
+    assert ADVICE in _table(cumulative["Summary"])[0]["Warnings"]
+    typing = _table(genome["Typing"], header_row=excel.TYPING_HEADER_ROW)[-1]
+    assert typing["Caveats, limits and what could not be determined"].endswith(ADVICE)
+    [note] = [c.comment.text for row in cumulative["Typing_matrix"].iter_rows() for c in row
+              if c.comment]
+    assert note.endswith(ADVICE)
