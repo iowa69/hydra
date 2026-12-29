@@ -280,6 +280,28 @@ def test_file_names_are_compared_as_the_system_does(app, monkeypatch):
     assert_not_copied_again(monkeypatch)                    # as on Windows
 
 
+@pytest.mark.parametrize("error", [
+    shutil.Error([("a", "b", "[Errno 13] not allowed")]), PermissionError(13, "not allowed"),
+    HydraError("not allowed")])
+def test_a_lost_file_that_cannot_be_copied_does_not_stop_the_start(app, monkeypatch, caplog,
+                                                                   error):
+    bundled, home = app
+    make_db(bundled, "new", NEW)
+    runtime.prepare()
+    (home / FILES[0]).unlink()
+    with monkeypatch.context() as refused:
+        fills_up(refused, error)
+        for _start in range(2):
+            caplog.clear()
+            assert start_again().db_root == home
+            said = caplog.records[-1].getMessage()
+            assert "could not be copied" in said and "results that need them can be" in said
+            assert "not allowed" in said and "disk space" not in said
+    assert read(home / "nucl" / "ncbi" / "sequences.fna.nsq") == "new"      # as it was
+    start_again()
+    assert (home / FILES[0]).exists()
+
+
 # ------------------------------------------------------- a disk too full for an upgrade
 #: What copytree() makes of a full disk on Linux, and on Windows; and a folder that
 #: could not even be created.
@@ -350,6 +372,25 @@ def test_a_disk_that_fills_up_meanwhile_leaves_every_database_whole(app, monkeyp
     start_again()
     for path in FILES:
         assert read(home / path) == read(bundled / path)
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_full_disk_and_a_lost_file_do_not_stop_the_start(app, monkeypatch, caplog, known):
+    bundled, home = app
+    make_db(bundled, "new", NEW)
+    runtime.prepare()
+    (home / "nucl" / "ncbi" / "sequences.fna").unlink()     # not usable for an upgrade
+    with monkeypatch.context() as full:
+        if known:
+            free_space(full, 1_000_000)
+        copied = fills_up(full, FULL[0])
+        assert start_again().db_root == home
+        assert copied == ([] if known else ["ncbi"])
+    said = caplog.records[-1].getMessage()
+    assert "missing from the databases" in said and "needs 19.1MB of free space" in said
+    assert "Free some disk space and start it again" in said and "works with" not in said
+    start_again()
+    assert (home / "nucl" / "ncbi" / "sequences.fna").exists()
 
 
 @pytest.mark.parametrize("home_has", ["nothing", "half a database", "one database less",

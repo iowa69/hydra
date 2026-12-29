@@ -498,7 +498,8 @@ def _seed(bundled: Path, db_root: Path) -> None:
                     raise HydraError(f"cannot read {home.manifest_path}. Close the program that "
                                      "has it open and start HYDRA-Win again") from exc
                 time.sleep(wait)
-        if _is_seeded(home, in_zip, built, folders, carried):
+        repair = _is_seeded(home, in_zip, built, folders, carried)
+        if repair:
             if _is_whole(bundled, home, in_zip, built):
                 return
             if _in_use(db_root) or _is_installing(db_root):
@@ -527,7 +528,7 @@ def _seed(bundled: Path, db_root: Path) -> None:
                 seeded = "" if _cannot_be(seeded, built) else seeded
                 _record(home, wrong, seeded=seeded)
             if (_free(db_root) < _space_needed(bundled, home, in_zip, built)
-                    and _is_usable(home, in_zip, folders)):
+                    and (repair or _is_usable(home, in_zip, folders))):
                 # Found out by copying, it would fill the disk at every start.
                 raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
             for name, entry in in_zip.items():
@@ -538,16 +539,29 @@ def _seed(bundled: Path, db_root: Path) -> None:
             if set(home.installed()) - set(in_zip):  # what was downloaded on this PC
                 databases._refresh_notice(home)
             _record(home, {}, seeded=max(seeded, built))
-        except OSError as exc:
+        except (OSError, HydraError) as exc:
             # copytree collects one (source, target, reason) per file.
             errors = exc.args[0] if isinstance(exc, shutil.Error) and exc.args else None
             reason = errors[0][-1] if isinstance(errors, list) and errors else exc
-            if _disk_full(exc):
+            full = _disk_full(exc)
+            if full:
                 shutil.rmtree(work, ignore_errors=True)  # it would count as space that is used
                 needed, free = _space_needed(bundled, home, in_zip, built), _free(db_root)
-                problem = (f"the databases of this version were not all copied to {db_root}: the "
-                           f"disk is too full. That needs {human_bytes(needed)} of free space"
-                           + (f", and {human_bytes(free)} is free" if free < needed else ""))
+                reason = (f"the disk is too full. That needs {human_bytes(needed)} of free space"
+                          + (f", and {human_bytes(free)} is free" if free < needed else ""))
+            if repair:
+                LOG.warning("the files that are missing from the databases in %s could not be "
+                            "copied from the zip: %s. HYDRA-Win starts without them, so results "
+                            "that need them can be missing or wrong. %s and start it again",
+                            db_root, reason, "Free some disk space" if full else
+                            "Close other programs that use this folder, or extract the "
+                            "HYDRA-Win zip again,")
+                return
+            if isinstance(exc, HydraError):
+                raise
+            if full:
+                problem = (f"the databases of this version were not all copied to {db_root}: "
+                           f"{reason}")
                 if _is_usable(home, in_zip, folders):
                     LOG.warning("%s. HYDRA-Win works with the databases that were already there. "
                                 "Free some disk space and start it again to get the new ones",
@@ -555,8 +569,8 @@ def _seed(bundled: Path, db_root: Path) -> None:
                     return
                 raise HydraError(f"{problem}. Free some disk space and start HYDRA-Win "
                                  "again") from exc
-            raise HydraError(f"could not copy the databases to {db_root} ({reason}). Free some "
-                             "disk space, close any other HYDRA-Win and start it again") from exc
+            raise HydraError(f"could not copy the databases to {db_root} ({reason}). Close any "
+                             "other HYDRA-Win and start it again") from exc
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
