@@ -253,6 +253,23 @@ def _same_files(source: Path, target: Path) -> bool:
     return True
 
 
+def _names_there(source: Path, target: Path, skip: tuple[str, ...] = ()) -> bool:
+    """Whether *target* has every file of *source*, but for the folders in *skip*. Only the
+    lists of the folders are compared: looking at each file would slow every start down."""
+    for folder, folders, files in os.walk(source):
+        if folder == str(source):
+            folders[:] = [name for name in folders if name not in skip]
+        try:
+            if files and not set(files).issubset(
+                    os.listdir(target / os.path.relpath(folder, source))):
+                return False
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:  # not readable at the moment: no sign of a loss
+            continue
+    return True
+
+
 def _record(store, entries: dict, **fields) -> None:
     """Add to the manifest of *store*, keeping the dates of *entries*."""
     if store.manifest_path.exists():
@@ -274,19 +291,83 @@ def _cut_short(manifest: Path) -> bool:
     return False
 
 
-def _is_seeded(home, in_zip: dict, built: str, organism_folders: list[Path]) -> bool:
+#: Days ahead of the PC's clock beyond which a date is taken for a wrong one. One that is
+#: less far ahead is soon in the past, and until then compared like any other.
+AHEAD = 30
+
+
+def _cannot_be(date: str, built: str) -> bool:
+    """Whether *date* was written while the PC's clock was far ahead: it would pass for
+    the newest for years. A clock that is behind the zip's own date cannot tell."""
+    now = time.time()
+    today, limit = (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(moment))
+                    for moment in (now, now + AHEAD * 86400))
+    return today >= built and date > limit
+
+
+def _wrong_dates(home, carried: set[str], built: str) -> dict:
+    """The entries of *carried*, what the zip has, whose date cannot be, without that date."""
+    return {name: {**entry, "installed": ""} for name, entry in home.installed().items()
+            if name in carried and _cannot_be(entry.get("installed", ""), built)}
+
+
+def _is_seeded(home, in_zip: dict, built: str, organism_folders: list[Path],
+               carried: set[str]) -> bool:
     """Whether nothing of the zip is newer than, or missing from, what is here."""
     from hydra_amr.utils import HydraError  # noqa: PLC0415
 
     try:
         entries = home.installed()
         seeded = home.manifest().get("seeded", "")
-        return (bool(seeded) and seeded >= built
+        return (bool(seeded) and seeded >= built and not _cannot_be(seeded, built)
+                and not _wrong_dates(home, carried, built)
                 and all((home.root / folder).is_dir() for folder in organism_folders)
                 and all(home.is_installed(name)
                         and entries[name].get("installed", "") >= entry.get("installed", "")
                         for name, entry in in_zip.items()))
     except HydraError:
+        return False
+
+
+def _is_whole(bundled: Path, home, in_zip: dict, built: str) -> bool:
+    """Whether a home that is seeded still has every file that was copied from the zip.
+
+    A database downloaded later than the zip was built has files of its own. Of a typing
+    module like that, only a whole set that is missing can be told, and copied.
+    """
+    from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
+
+    from . import databases  # noqa: PLC0415
+
+    entries = home.installed()
+    for name, entry in in_zip.items():
+        if entries[name].get("installed", "") == entry.get("installed", "") and not all(
+                _names_there(bundled / part, home.root / part) for part in _parts(bundled, entry)):
+            return False
+    if home.manifest().get("seeded", "") > built:  # by a newer version, with other files
+        return True
+    for route in databases.ORGANISM_ROUTES:
+        source, target = (organisms.get(route.key).root(root / organisms.DB_SUBDIR)
+                          for root in (bundled, home.root))
+        if not source.is_dir():
+            continue
+        if _organism_date(home, route) > built:
+            if _sets_to_add(bundled, home, route):
+                return False
+        elif not _names_there(source, target, skip=route.download):
+            return False
+    return True
+
+
+def _is_installing(db_root: Path) -> bool:
+    """Whether another copy is changing the databases: the files of one that it is putting
+    in place do not match the manifest for a moment."""
+    from . import databases  # noqa: PLC0415
+
+    try:
+        with open(db_root / databases.LOCK_FILE, "r+b") as handle:
+            return not _try_lock(handle)
+    except OSError:
         return False
 
 
@@ -296,9 +377,10 @@ def _seed(bundled: Path, db_root: Path) -> None:
     A database is copied under a temporary name, swapped in whole and only then
     recorded in the manifest, so a copy that was interrupted is never taken for
     a database and the next start finishes it. Replaced are databases older than
-    the zip's, and those of the same date that lack some of its files (the copy
-    of an earlier version, cut short). What the zip does not carry stays, and so
-    does a database downloaded after the zip was built.
+    the zip's, those of the same date that lack some of its files (a file that was
+    lost, or the copy of an earlier version, cut short), and those with a date that
+    cannot be. What the zip does not carry stays, and so does a database downloaded
+    after the zip was built.
     """
     from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
     from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
@@ -313,6 +395,9 @@ def _seed(bundled: Path, db_root: Path) -> None:
                          "zip again") from exc
     built = max((entry.get("installed", "") for name, entry in in_zip.items()
                  if name in databases.BUNDLED), default="")
+    theirs = bundled / organisms.DB_SUBDIR
+    carried = set(in_zip) | {f"typing-{route.key}" for route in databases.ORGANISM_ROUTES
+                             if organisms.get(route.key).root(theirs).is_dir()}
     # Organism typing data is judged by its files, below.
     in_zip = {name: entry for name, entry in in_zip.items() if not name.startswith("typing-")}
     folders = [organisms.get(route.key).root(Path(organisms.DB_SUBDIR))
@@ -321,15 +406,17 @@ def _seed(bundled: Path, db_root: Path) -> None:
     db_root.mkdir(parents=True, exist_ok=True)
     lock = db_root / ".seeding.lock"
     # Before the lock is taken: this account may not be able to write here.
-    if _is_seeded(DatabaseStore(db_root), in_zip, built, folders):
+    home = DatabaseStore(db_root)
+    if (_is_seeded(home, in_zip, built, folders, carried)
+            and _is_whole(bundled, home, in_zip, built)):
         return
     try:
         open(lock, "a+b").close()
     except OSError as exc:
         home = DatabaseStore(db_root)
         if all(home.is_installed(name) for name in in_zip):
-            LOG.warning("the databases in %s are not those of this version, and this account "
-                        "cannot replace them (%s); using them as they are", db_root,
+            LOG.warning("the databases in %s are incomplete or not those of this version, and "
+                        "this account cannot replace them (%s); using them as they are", db_root,
                         exc.strerror or exc)
             return
         raise HydraError(f"cannot write to {db_root} ({exc.strerror or exc}), where the "
@@ -351,8 +438,16 @@ def _seed(bundled: Path, db_root: Path) -> None:
                     raise HydraError(f"cannot read {home.manifest_path}. Close the program that "
                                      "has it open and start HYDRA-Win again") from exc
                 time.sleep(wait)
-        if _is_seeded(home, in_zip, built, folders):
-            return
+        if _is_seeded(home, in_zip, built, folders, carried):
+            if _is_whole(bundled, home, in_zip, built):
+                return
+            if _in_use(db_root) or _is_installing(db_root):
+                LOG.warning("files are missing from the databases in %s. Another HYDRA-Win is "
+                            "using them: when it has finished, close it and start HYDRA-Win "
+                            "again, which copies the files from the zip", db_root)
+                return
+            LOG.warning("files are missing from the databases in %s; copying them from the zip "
+                        "again", db_root)
         if _in_use(db_root):
             raise HydraError("another HYDRA-Win is analysing genomes with the databases of an "
                              "earlier version. Start this one again when it has finished")
@@ -364,6 +459,13 @@ def _seed(bundled: Path, db_root: Path) -> None:
             work = db_root / f".seeding-{os.getpid()}-{time.time_ns()}"
         LOG.info("copying the databases of this version to %s", db_root)
         try:
+            wrong = _wrong_dates(home, carried, built)
+            if wrong or _cannot_be(seeded, built):
+                LOG.warning("some databases (%s) have a date in the future: this PC's clock was "
+                            "wrong when they were installed. Those of this version replace them",
+                            ", ".join(wrong) or "typing data")
+                seeded = "" if _cannot_be(seeded, built) else seeded
+                _record(home, wrong, seeded=seeded)
             for name, entry in in_zip.items():
                 _seed_database(bundled, home, name, entry, work)
             for route in databases.ORGANISM_ROUTES:
@@ -392,11 +494,17 @@ def _copy_notices(bundled: Path, db_root: Path) -> None:
         LOG.warning("could not copy the database notices: %s", exc)
 
 
-def _seed_database(bundled: Path, home, name: str, entry: dict, work: Path) -> None:
+def _parts(bundled: Path, entry: dict) -> list[str]:
+    """The folders of a database in the zip."""
     # The DNA point-mutation references belong to 'protein' but live beside it.
     parts = [entry["path"]] + (["mutation"] if entry.get("kind") == "prot" else [])
     parts = [part for part in parts if (bundled / part).is_dir()]
-    if entry["path"] not in parts:
+    return parts if entry["path"] in parts else []
+
+
+def _seed_database(bundled: Path, home, name: str, entry: dict, work: Path) -> None:
+    parts = _parts(bundled, entry)
+    if not parts:
         return
     if home.is_installed(name):
         date, mine = entry.get("installed", ""), home.installed()[name].get("installed", "")
@@ -411,22 +519,47 @@ def _seed_database(bundled: Path, home, name: str, entry: dict, work: Path) -> N
     _record(home, {name: entry})
 
 
+def _organism_date(home, route) -> str:
+    """The date of one organism's typing data in *home*, as far as the zip carries it."""
+    date = home.manifest().get("seeded", "")
+    if not route.download:
+        # Only a download records a module in the manifest. For a module that
+        # is part zip, part download, that date says nothing about the zip's part.
+        date = max(date, home.installed().get(f"typing-{route.key}", {}).get("installed", ""))
+    return date
+
+
+def _sets_to_add(bundled: Path, home, route) -> list[Path]:
+    """The files of the zip's typing sets that a module downloaded later lacks."""
+    from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
+
+    from . import databases  # noqa: PLC0415
+
+    return databases._typing_files(home, DatabaseStore(bundled), route.key)
+
+
 def _seed_organism(bundled: Path, home, route, built: str, work: Path) -> None:
     """The zip's part of one organism's typing data. The databases downloaded on
     this PC (spa, cap, ShigEiFinder) are folders beside it and are not touched."""
+    from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
     from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
+
+    from . import databases  # noqa: PLC0415
 
     entry = organisms.get(route.key)
     theirs, ours = bundled / organisms.DB_SUBDIR, home.root / organisms.DB_SUBDIR
     source, target = entry.root(theirs), entry.root(ours)
     if not source.is_dir():
         return
-    date = home.manifest().get("seeded", "")
-    if not route.download:
-        # Only a download records a module in the manifest. For a module that
-        # is part zip, part download, that date says nothing about the zip's part.
-        date = max(date, home.installed().get(f"typing-{route.key}", {}).get("installed", ""))
-    if (date > built and target.is_dir()) or (date == built and _same_files(source, target)):
+    date = _organism_date(home, route)
+    if date > built and target.is_dir():
+        # What was downloaded stays. A set that it lacks is added, but not to the home of
+        # a newer version, which would take the older set for its own.
+        if (home.manifest().get("seeded", "") <= built and databases._copy_database(
+                home, DatabaseStore(bundled), f"typing-{route.key}", {})):
+            LOG.info("copied the missing part of the %s typing data", entry.title)
+        return
+    if date == built and _same_files(source, target):
         return
     LOG.info("copying %s typing data", entry.title)
     staged = work / route.key
