@@ -590,7 +590,7 @@ class App:
         status.pack(side="left", fill="x", expand=True, padx=(gap * 2, 0))
         self.status = ttk.Label(status, text="Ready", anchor="w")
         self.status.pack(side="top", fill="x")
-        _wrap(self.status, status)
+        _wrap(self.status, status, margin=int(4 * self.scale))  # the label has padding of its own
         self.bar = ttk.Progressbar(status, mode="determinate", maximum=1000)
         self.bar.pack(side="top", fill="x", pady=(int(4 * self.scale), 0))
 
