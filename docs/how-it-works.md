@@ -49,10 +49,10 @@ and every sheet of both workbooks count an AMR gene only when it is a **confiden
   catalogue makes is listed under **AMR genes in other catalogues only (not counted)**,
   and its sheet row says `not counted: AMRFinderPlus does not report this gene`.
 
-Every other AMR hit is listed under **AMR genes to check**, with the reason
-(`blaTEM-1 (partial: 72.4% of the reference gene)`). Whatever is not counted is on the
-**AMR_to_check** sheet, and every raw hit is on **All_hits**. A counted gene has one name
-everywhere, the one the AMRFinderPlus protein search gives it, whichever database's call
+Every other AMR hit of that search is listed under **AMR genes to check**, with the reason
+(`blaTEM-1 (partial: 72.4% of the reference gene)`). A weaker hit that only other catalogues
+make is not on the Summary. Whatever is not counted is on the **AMR_to_check** sheet, and
+every raw hit is on **All_hits**. A counted gene has one name everywhere, the one the AMRFinderPlus protein search gives it, whichever database's call
 is primary, and that search's finding is judged first: a stop codon it sees is not
 outvoted by a nucleotide match. The resistance score, ESBL, carbapenemase and colistin
 rows rest on counted genes and established mutations only. A drug class is listed when a counted gene *or* an
@@ -287,10 +287,10 @@ contains:
 
 | Sheet | Contents |
 | --- | --- |
-| `Summary` | One row per assembly: the headline organism typing, every typing call, each mutation and its resistance |
+| `Summary` | One row per assembly: the headline organism typing, every typing call, each mutation and its resistance, the stress genes in a column of their own, and the full path of the assembly |
 | `AMR_matrix` | Assembly × gene matrix of the counted AMR genes and the stress genes, colour-coded by identity, with the drug class above each gene. *AMR genes (n)* is the Summary's count |
-| `AMR_to_check` | Every AMR locus left out of the matrix, with its assembly and the reason |
-| `Mutations_matrix` | Assembly × gene; each cell states the change(s) the assembly carries (`S83L; D87N`, `G134AfsTer11`), with the resistance above each gene |
+| `AMR_to_check` | Every AMR, stress, virulence and plasmid locus left out of the matrices, with its category, its assembly and the reason |
+| `Mutations_matrix` | Assembly × gene; each cell states the change(s) the assembly carries (`S83L; D87N`, `G134AfsTer11`), with every resistance those changes stand for above each gene |
 | `Virulence_matrix` | Same layout, for virulence genes |
 | `Plasmids_matrix` | Same layout, for plasmid replicons |
 | `Typing_matrix` | Assembly × typing scheme, with the call in each cell and the organism above each column. The headline calls are in column D. A call that could not be made is coloured instead of left blank, and its caveat is the cell's comment |
