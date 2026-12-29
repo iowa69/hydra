@@ -14,11 +14,15 @@ import shutil
 
 import pytest
 
-from hydra_amr import cli
-from hydra_amr.db.manager import DatabaseStore
-from hydra_amr.config import default_db_dir
-from hydra_amr.seqio import read_fasta
-from hydra_amr.utils import LOG
+# hydra_amr.cli imports the report writer, which needs pandas. The Windows build
+# installs neither it nor the databases these tests search, so it skips the file.
+pytest.importorskip("pandas")
+
+from hydra_amr import cli  # noqa: E402
+from hydra_amr.db.manager import DatabaseStore  # noqa: E402
+from hydra_amr.config import default_db_dir  # noqa: E402
+from hydra_amr.seqio import read_fasta  # noqa: E402
+from hydra_amr.utils import LOG  # noqa: E402
 
 STORE = DatabaseStore(default_db_dir())
 GYRA = "WP_001281243.1"  # E. coli GyrA, the reference gyrA_S83L is catalogued against
