@@ -89,3 +89,19 @@ def test_a_cutoff_of_zero_is_recorded(name, text):
 
 def test_automatic_settings_need_no_upstream_flag():
     assert core.Settings().describe()["Equivalent upstream flags"] == "none (upstream defaults)"
+
+
+# ---- the longest "shortest contig" -------------------------------------------
+def test_a_contig_length_is_written_as_a_whole_number():
+    settings = core.Settings.parse(min_contig="1000000")
+    assert settings.cli_flags() == ["--min-contig-length", "1000000"]
+    assert settings.changed() == ["contigs ≥ 1000000 bp"]
+
+
+def test_the_hydra_command_accepts_the_recorded_flags():
+    pytest.importorskip("pandas")  # upstream's CLI module imports its report writers
+    from hydra_amr import cli as upstream
+
+    settings = core.Settings.parse(identity="92.5", coverage="70", min_contig="1000000")
+    args = upstream.build_parser().parse_args(["run", "-a", "x.fasta", *settings.cli_flags()])
+    assert (args.min_identity, args.min_coverage, args.min_contig_length) == (92.5, 70, 1000000)

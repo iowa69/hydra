@@ -659,7 +659,7 @@ class Settings:
                            ("partial_coverage", "partial genes ≥ {:g}% coverage"),
                            ("mutation_identity", "mutations ≥ {:g}% identity"),
                            ("mutation_coverage", "mutations ≥ {:g}% coverage"),
-                           ("min_contig", "contigs ≥ {:g} bp")):
+                           ("min_contig", "contigs ≥ {} bp")):
             value = getattr(self, name)
             if value is not None:
                 out.append(text.format(value))
@@ -686,7 +686,8 @@ class Settings:
                            ("min_contig", "--min-contig-length")):
             value = getattr(self, name)
             if value is not None:
-                flags += [flag, f"{value:g}"]
+                # A length is an integer, which {:g} can write as 1e+06.
+                flags += [flag, str(value) if name == "min_contig" else f"{value:g}"]
         return flags
 
     def moved(self, dbs: Sequence[str]) -> list[tuple[str, str, float, str]]:
