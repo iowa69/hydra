@@ -14,6 +14,9 @@ from hydra_win import reserve
 
 
 def _gene(name, **kw):
+    """An acquired gene call. Pass ``subclass`` where the agent reads it: the
+    escalation column for carbapenemases is driven by the catalogue's subclass,
+    because forty families cannot be listed by name without missing some."""
     return Hit(sample="g", database="ncbi", gene=name, element_type="AMR",
                identity_pct=100.0, coverage_pct=100.0, **kw)
 
@@ -86,12 +89,17 @@ def test_porin_loss_is_not_a_carbapenemase():
     ("vanB", "VRE"),
     ("mecA", "MRSA"),
     ("mecC", "MRSA"),
-    ("blaNDM-1", "Carbapenemase"),
-    ("blaOXA-48", "Carbapenemase"),
 ])
 def test_a_reserve_determinant_fires(gene, agent):
     flags = reserve.flags(_result("Enterococcus faecium", "Enterococcus_faecium"), [_gene(gene)])
     assert (agent, "flag") in _fired(flags)
+
+
+@pytest.mark.parametrize("gene", ["blaNDM-1", "blaOXA-48", "blaKPC-2", "blaVIM-2"])
+def test_a_carbapenemase_fires_on_the_subclass_its_call_carries(gene):
+    flags = reserve.flags(_result("Klebsiella pneumoniae", "Klebsiella_pneumoniae"),
+                          [_gene(gene, drug_class="BETA-LACTAM", subclass="CARBAPENEM")])
+    assert ("Carbapenemase", "flag") in _fired(flags)
 
 
 def test_an_acquired_fosA_is_a_finding_even_in_klebsiella():
@@ -255,3 +263,45 @@ def test_an_unidentified_genome_rules_no_agent_out():
     flags = reserve.flags(_result("unknown", None), [])
     assert _levels(flags)["Daptomycin"] == "genes only"
     assert _levels(flags)["Cefiderocol"] == "not assessed"
+
+
+# ---------------------------------------------------------------- the fix pass
+def test_a_gene_cut_by_a_contig_end_raises_nothing():
+    """Everywhere else the workbook says a contig-end call is NOT evidence of
+    disruption and that loss of function was not assessed. A red cell reading
+    'cirA_N467MfsTer15' would say the opposite, on assembly quality alone."""
+    hit = _mut("cirA", "N467MfsTer15", drug_class="CEFIDEROCOL", subclass="CEFIDEROCOL")
+    object.__setattr__(hit, "resolution", "CONTIG_END") if False else None
+    hit.resolution = "CONTIG_END"
+    flags = reserve.flags(_result("Klebsiella pneumoniae", "Klebsiella_pneumoniae"), [hit])
+    assert _fired(flags) == set()
+
+
+def test_a_token_matches_the_agent_it_names_and_not_a_combination_it_heads():
+    """ftsI_Y334YTIPY is labelled CEFTAROLINE-AVIBACTAM. That is avibactam
+    resistance, not a word about the anti-MRSA cephalosporin ceftaroline."""
+    hit = _mut("ftsI", "Y334YTIPY", drug_class="BETA-LACTAM",
+               subclass="AZTREONAM-AVIBACTAM/CEFTAROLINE-AVIBACTAM/CEFTAZIDIME-AVIBACTAM")
+    flags = reserve.flags(_result("Escherichia coli", "Escherichia"), [hit])
+    assert ("Ceftaroline (ceftobiprole)", "check") not in _fired(flags)
+    assert ("Ceftazidime-avibactam (aztreonam-avibactam)", "check") in _fired(flags)
+
+
+def test_an_agent_whose_mutations_skip_this_species_says_genes_only():
+    """Enterobacter cloacae read 'clear' for colistin, tigecycline and the
+    boronates: the catalogue holds mgrB and phoPQ mutations for Klebsiella and
+    Escherichia, and none for Enterobacter."""
+    levels = _levels(reserve.flags(_result("Enterobacter cloacae", "Enterobacter_cloacae"), []))
+    assert levels["Colistin (polymyxin B)"] == "genes only"
+    assert levels["Tigecycline (eravacycline, omadacycline)"] == "genes only"
+
+
+def test_fosfomycin_rests_on_its_acquired_genes():
+    """murA_G257D is in every USA300 and ptsI_V25I in a reference ST131. The
+    spec's own acceptance table says neither genome raises a Reserve-threatened
+    flag, so the column rests on the plasmid fosA variants."""
+    hit = _mut("murA", "G257D", drug_class="FOSFOMYCIN", subclass="FOSFOMYCIN")
+    flags = reserve.flags(_result("Staphylococcus aureus", "Staphylococcus_aureus"), [hit])
+    assert ("Fosfomycin (IV)", "check") not in _fired(flags)
+    assert ("Fosfomycin (IV)", "flag") in _fired(
+        reserve.flags(_result("Klebsiella pneumoniae"), [_gene("fosA3")]))

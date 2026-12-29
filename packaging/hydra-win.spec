@@ -11,8 +11,11 @@ ASSETS = SRC / "hydra_win" / "assets"
 # The unzipped folder carries the version, so two releases on one desktop are
 # told apart. HYDRA-Win.exe keeps its plain name: the guide tells people to
 # double-click it, and tools/ci.py finds it by that name.
+# hydra_win/__init__.py imports its version rather than stating one, so read the
+# package that states it. A miss here is a TypeError at spec-import time, which
+# fails the Windows build; tests/test_versions.py evaluates this expression.
 VERSION = re.search(r'__version__ = "([^"]+)"',
-                    (SRC / "hydra_win" / "__init__.py").read_text("utf-8"))[1]
+                    (SRC / "hydra_amr" / "__init__.py").read_text("utf-8"))[1]
 
 datas = [
     (str(SRC / "hydra_amr" / "data"), "hydra_amr/data"),

@@ -53,3 +53,19 @@ def test_the_windows_button_points_at_the_release_page():
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "releases/latest/download/HYDRA-Win" not in text, f"{name} links a fixed zip name"
         assert "releases/latest" in text, f"{name} does not link the release page"
+
+
+def test_the_packaging_spec_can_read_the_version():
+    """The spec names the download folder HYDRA-Win-v<version>, and nothing else
+    in the suite executes it: PyInstaller reads it, and a failure there fails the
+    Windows build with no test to catch it. src/hydra_win/__init__.py imports its
+    version rather than stating one, so a regex for an assignment finds nothing."""
+    text = (ROOT / "packaging" / "hydra-win.spec").read_text(encoding="utf-8")
+    found = re.search(r"VERSION = re\.search\(\s*r?'([^']+)',\s*\n?\s*\(SRC / \"(\w+)\"",
+                      text)
+    assert found, "the spec no longer reads the version the way this test checks"
+    pattern, package = found.group(1), found.group(2)
+    source = (ROOT / "src" / package / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(pattern, source)
+    assert match, f"the spec's regex finds no version in src/{package}/__init__.py"
+    assert match[1] == hydra_amr.__version__

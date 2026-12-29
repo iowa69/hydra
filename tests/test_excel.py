@@ -11,9 +11,10 @@ from hydra_win import excel
 
 def _hit(sample, db, gene, *, start, end, contig="contig_1", strand="+", identity=100.0,
          coverage=100.0, element_type="AMR", drug_class="BETA-LACTAM", primary=True,
-         method="BLASTN", resolution="COMPLETE", note="", mutation=None):
+         method="BLASTN", resolution="COMPLETE", note="", mutation=None, subclass=""):
     return Hit(sample=sample, database=db, gene=gene, element_type=element_type,
-               drug_class=drug_class, sequence=contig, start=start, end=end, strand=strand,
+               drug_class=drug_class, subclass=subclass,
+               sequence=contig, start=start, end=end, strand=strand,
                identity_pct=identity, coverage_pct=coverage, primary=primary, method=method,
                resolution=resolution, note=note, product=f"{gene} product", mutation=mutation)
 

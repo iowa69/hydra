@@ -103,16 +103,10 @@ PARTIAL_FONT = Font(italic=True)
 #: greyed and struck through wherever a reader meets only a single cell of it
 #: (a matrix cell, a pivot cell), as well as saying so in words.
 NOT_CONFIRMED_FONT = Font(italic=True, strike=True, color="7F7F7F")
-#: ``Hit.resolution`` for such a row, set upstream by
-#: hydra_amr.engines.lesions.disclose_contig_end().
-CONTIG_END_RESOLUTION = "CONTIG_END"
-
-
-def is_contig_end(hit: Hit) -> bool:
-    """Whether this row's gene runs off the end of its contig."""
-    detail = getattr(hit, "mutation", None)
-    return (hit.resolution == CONTIG_END_RESOLUTION
-            or (detail is not None and detail.call_type == "contig_end"))
+#: ``Hit.resolution`` for such a row, and the test for it. Both live in calls.py
+#: so that the workbook and the Reserve flags apply one rule, not two copies.
+CONTIG_END_RESOLUTION = confidence.CONTIG_END_RESOLUTION
+is_contig_end = confidence.is_contig_end
 
 
 def weak_font(hit: Hit) -> Font | None:
@@ -888,7 +882,11 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
     if fired:
         row = _section(ws, row, "Reserve alerts")
         for flag in fired:
-            row = _kv(ws, row, flag.agent, flag.why, colour=FLAG_FILLS.get(flag.level))
+            # Prefixed for the same reason the cumulative column is: the Scores
+            # section below writes a row called Carbapenemase too, and a reader --
+            # or a dict built from this sheet -- cannot tell the two apart.
+            row = _kv(ws, row, f"Alert: {flag.agent}", flag.why,
+                      colour=FLAG_FILLS.get(flag.level))
         row += 1
     row = _section(ws, row, "Identification")
     row = _kv(ws, row, "Assembly", result.sample)
@@ -1439,12 +1437,25 @@ def summary_gene_columns(results: Sequence[SampleResult]) -> list[tuple[str, str
     Empty when the run holds more genes than one row can carry -- see
     :data:`SUMMARY_COLUMN_LIMIT`.
     """
+    out, _dropped = summary_gene_columns_and_whether_dropped(results)
+    return out
+
+
+def summary_gene_columns_and_whether_dropped(
+        results: Sequence[SampleResult]) -> tuple[list[tuple[str, str, str]], bool]:
+    """As :func:`summary_gene_columns`, and whether the block was dropped for width.
+
+    A caller that cannot tell "dropped" from "this run produced no gene column"
+    writes "too many genes in this run" over a workbook that has none.
+    """
     out: list[tuple[str, str, str]] = []
     for cat in SUMMARY_CATEGORIES:
         columns = (mutation_matrix_data(results)[0] if cat == MUTATION
                    else matrix_data(results, (cat,))[0])
         out += [(cat, cls, gene) for cls, gene in columns]
-    return [] if len(out) > SUMMARY_COLUMN_LIMIT - SUMMARY_LEAD_ALLOWANCE else out
+    if len(out) > SUMMARY_COLUMN_LIMIT - SUMMARY_LEAD_ALLOWANCE:
+        return [], True
+    return out, False
 
 
 def summary_flag_first_column(titles: Sequence[str], genes: Sequence) -> int:
@@ -1921,7 +1932,7 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
     note_row = len(rows) + 3
     run_rows = [(f"NOT PERFORMED ({name} not installed)", impact)
                 for name, impact in info.missing_analyses.items()]
-    if not genes and any(result.hits for result in results):
+    if not genes and summary_gene_columns_and_whether_dropped(results)[1]:
         run_rows += [("Genes", GENE_BLOCK_NOTE)]
     run_rows += [("HYDRA-Win", info.app_version), ("Analysis engine", info.upstream),
                  ("Date", info.date), ("Databases", info.databases)]

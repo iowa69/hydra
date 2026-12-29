@@ -40,12 +40,12 @@ def _write(tmp_path, result):
 
 def test_the_genome_summary_names_the_agent_a_marker_threatens(tmp_path):
     book = _write(tmp_path, _genome("g", "Enterococcus faecium", "cfr"))
-    assert _rows(book["Summary"])["Linezolid (tedizolid)"].startswith("marker found: cfr")
+    assert _rows(book["Summary"])["Alert: Linezolid (tedizolid)"].startswith("marker found: cfr")
 
 
 def test_an_escalation_marker_is_shown_too(tmp_path):
     book = _write(tmp_path, _genome("g", "Staphylococcus aureus", "mecA"))
-    assert _rows(book["Summary"])["MRSA"].startswith("marker found: mecA")
+    assert _rows(book["Summary"])["Alert: MRSA"].startswith("marker found: mecA")
 
 
 def test_a_genome_with_nothing_to_flag_has_no_block(tmp_path):
@@ -79,7 +79,7 @@ def test_a_mutation_reaches_the_block_as_a_check(tmp_path):
     mutation.subclass = "DAPTOMYCIN"
     result = _genome("g", "Staphylococcus aureus", organism="Staphylococcus_aureus",
                      hits=[mutation])
-    assert _rows(_write(tmp_path, result)["Summary"])["Daptomycin"].startswith(
+    assert _rows(_write(tmp_path, result)["Summary"])["Alert: Daptomycin"].startswith(
         "marker found, to confirm: mprF_L431F")
 
 
@@ -153,3 +153,16 @@ def test_a_genome_with_nothing_to_flag_logs_nothing(caplog):
     with caplog.at_level("INFO", logger="hydra"):
         assert core.log_reserve_alerts(matrix._ec958(genes=("blaTEM-1",))) == ""
     assert "Reserve alerts" not in caplog.text
+
+
+def test_an_alert_does_not_collide_with_the_score_of_the_same_name(tmp_path):
+    """The 0-3 score has a row called Carbapenemase and so would the alert. A
+    dict of the Summary keeps the last row, so the alert vanished -- which is
+    how tools/ci.py came to assert something it could never see."""
+    result = _genome("g", "Klebsiella pneumoniae", organism="Klebsiella_pneumoniae")
+    result.hits += _called("g", "blaKPC-2", start=1000, drug_class="BETA-LACTAM",
+                           subclass="CARBAPENEM")
+    result.scores["has_carbapenemase"] = "yes"
+    rows = _rows(_write(tmp_path, result)["Summary"])
+    assert rows["Alert: Carbapenemase"].startswith("marker found: blaKPC-2")
+    assert rows["Carbapenemase"] in ("yes", "no", True, False)

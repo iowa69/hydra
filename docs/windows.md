@@ -121,6 +121,16 @@ to a Reserve agent; they are the reason a patient is on one. WHO's Reserve list
 holds neither methicillin nor vancomycin, so a strict reading of AWaRe would
 pass over an MRSA in silence. HYDRA-Win does not.
 
+The carbapenemase line reads the subclass the reference catalogue gives the gene,
+not a list of enzyme families, so a database update that adds a family is covered
+the day it ships. One consequence is worth knowing: every *Acinetobacter
+baumannii* carries a chromosomal oxacillinase of the OXA-51, OXA-213 or OXA-134
+families, the catalogue gives those the same carbapenem label as an acquired
+enzyme, and no field in the shipped data separates the two. So an *Acinetobacter*
+raises this line on its own intrinsic gene. Whether that gene confers carbapenem
+resistance depends on the insertion sequence upstream of it, which an assembly
+alone does not settle; the note on the cell says so.
+
 | What the cell says | What it rests on |
 | --- | --- |
 | **marker found: `<gene>`** | An acquired gene, counted with confidence. |
@@ -141,6 +151,16 @@ without its ligase, `erm` alone where the combination needs a streptogramin A
 determinant, and the porin losses that raise a carbapenem MIC without being a
 carbapenemase. A flag that fires on every isolate of a species stops being
 read.
+
+For the same reason the fosfomycin line rests on the acquired `fosA` variants
+alone. The catalogue also curates target and transporter mutations for
+fosfomycin - `murA`, `ptsI`, `uhpT`, `glpT` - but `murA_G257D` is in every
+USA300 and `ptsI_V25I` in reference ST131, so a cell that fired on those would
+fire on ordinary isolates. They are still reported, on the **Mutations** sheet.
+
+A gene cut by the end of a contig raises nothing here either. The rest of the
+workbook treats such a call as "loss of function not assessed", and a red cell
+naming the change would say otherwise on nothing but assembly quality.
 
 The same block appears on `Cumulative_results.xlsx`, one column per agent, to
 the left of the genes.

@@ -44,6 +44,8 @@ from typing import Iterable, Sequence
 
 from hydra_amr.records import Hit, SampleResult
 
+from .calls import is_contig_end
+
 #: A flag that rests on an acquired gene.
 FLAG = "flag"
 #: A flag that rests on a point mutation or a loss of function: it needs confirming.
@@ -73,6 +75,10 @@ class Agent:
     genes: tuple[str, ...] = ()
     #: Class/subclass tokens. A *point mutation* carrying one is a CHECK.
     tokens: tuple[str, ...] = ()
+    #: Class/subclass tokens read off an *acquired gene's own* label: a gene
+    #: carrying one is a FLAG. For a family too large and too fast-moving to list
+    #: by name, where the catalogue's own subclass is the better discriminator.
+    gene_tokens: tuple[str, ...] = ()
     #: Fragments of a species name the agent is used against. Outside these the
     #: column is clear: "genes only" under Daptomycin for an E. coli would be a
     #: sentence about a drug nobody would give it, on every report.
@@ -109,8 +115,15 @@ _GRAM_NEGATIVE = _ENTEROBACTERALES + ("Pseudomonas", "Acinetobacter", "Stenotrop
 
 _CEFIDEROCOL_TAXGROUPS = ("Acinetobacter_baumannii", "Escherichia",
                           "Klebsiella_pneumoniae", "Pseudomonas_aeruginosa")
-_BLI_TAXGROUPS = ("Enterobacter_cloacae", "Escherichia", "Klebsiella_pneumoniae",
-                  "Pseudomonas_aeruginosa")
+_AVIBACTAM_TAXGROUPS = ("Enterobacter_cloacae", "Escherichia", "Klebsiella_pneumoniae",
+                        "Pseudomonas_aeruginosa")
+#: The boronates hold mutations for two taxgroups, not the avibactam four.
+_BORONATE_TAXGROUPS = ("Klebsiella_pneumoniae", "Pseudomonas_aeruginosa")
+_COLISTIN_TAXGROUPS = ("Acinetobacter_baumannii", "Escherichia", "Klebsiella_pneumoniae",
+                       "Pseudomonas_aeruginosa", "Salmonella")
+_TIGECYCLINE_TAXGROUPS = ("Acinetobacter_baumannii", "Enterococcus_faecalis",
+                          "Enterococcus_faecium", "Escherichia", "Klebsiella_pneumoniae",
+                          "Staphylococcus_aureus")
 
 AGENTS: tuple[Agent, ...] = (
     # ---- why a Reserve agent is needed in the first place -------------------
@@ -123,15 +136,22 @@ AGENTS: tuple[Agent, ...] = (
           "as the usual next step. vanC, intrinsic to E. gallinarum and "
           "E. casseliflavus, is deliberately not counted",
           genes=(r"van[ABDEGLMN]",)),
+    # Read from the gene's own subclass, not from a list of family names. The
+    # catalogue holds 1,758 carbapenem-hydrolysing proteins across some forty
+    # families, and a hand-written list of numbered families caught blaOXA-245
+    # by accident while missing blaOXA-72 -- the second commonest Acinetobacter
+    # carbapenemase in the world -- and every GES carbapenemase. The subclass
+    # discriminates cleanly: no ESBL and no AmpC carries it.
     Agent("Carbapenemase", "escalation",
           "a carbapenem-hydrolysing enzyme, which is what puts an isolate on "
-          "ceftazidime-avibactam, meropenem-vaborbactam or cefiderocol. Porin "
-          "loss raises the carbapenem MIC but is not a carbapenemase and is not "
-          "counted here",
-          genes=(r"blaKPC-\d+", r"blaNDM-\d+", r"blaVIM-\d+", r"blaIMP-\d+",
-                 r"blaSPM-\d+", r"blaSIM-\d+", r"blaGIM-\d+", r"blaAFM-\d+",
-                 r"blaFRI-\d+", r"blaSME-\d+", r"blaIMI-\d+", r"blaNMC-A",
-                 r"blaOXA-(23|24|40|48|58|143|181|232|235|244|.?48\w*)\w*")),
+          "ceftazidime-avibactam, meropenem-vaborbactam or cefiderocol. In "
+          "Acinetobacter the species' own oxacillinase (the OXA-51, OXA-213 and "
+          "OXA-134 families) carries this same label, and whether it confers "
+          "resistance depends on the insertion sequence upstream of it; the "
+          "shipped catalogue holds no field that separates those from an "
+          "acquired enzyme. Porin loss raises the carbapenem MIC but is not a "
+          "carbapenemase and is not counted",
+          gene_tokens=("CARBAPENEM",)),
 
     # ---- the Reserve agents themselves --------------------------------------
     Agent("Linezolid (tedizolid)", "reserve",
@@ -154,13 +174,16 @@ AGENTS: tuple[Agent, ...] = (
           "WHO AWaRe Reserve. mcr is the acquired, transferable determinant; "
           "mgrB, pmrAB and phoPQ changes are the commoner chromosomal route",
           genes=(r"mcr-[\d.]+(_set)?",),
-          tokens=("COLISTIN", "POLYMYXIN")),
+          tokens=("COLISTIN", "POLYMYXIN"),
+          applies_to=_GRAM_NEGATIVE,
+          taxgroups=_COLISTIN_TAXGROUPS),
     Agent("Tigecycline (eravacycline, omadacycline)", "reserve",
           "WHO AWaRe Reserve. tet(X3) onwards and tmexCD-toprJ are the acquired "
           "determinants. The chromosomal efflux pumps mepA and oqxAB carry the "
           "same catalogue label and are deliberately not counted",
           genes=(r"tet\(X[3-9]\)", r"tet\(X\d\d\)", r"tmex[CD]\d", r"toprJ\d"),
-          tokens=("TIGECYCLINE",)),
+          tokens=("TIGECYCLINE",),
+          taxgroups=_TIGECYCLINE_TAXGROUPS),
     Agent("Ceftazidime-avibactam (aztreonam-avibactam)", "reserve",
           "WHO AWaRe Reserve. The KPC variants listed here are the ones that "
           "restore ceftazidime-avibactam resistance, often while making the "
@@ -168,14 +191,15 @@ AGENTS: tuple[Agent, ...] = (
           genes=(r"blaKPC-(21|27|31|35|62|160)", r"blaGES-55", r"blaCMY-219"),
           tokens=("AVIBACTAM",),
           applies_to=_ENTEROBACTERALES + ("Pseudomonas",),
-          taxgroups=_BLI_TAXGROUPS),
+          taxgroups=_AVIBACTAM_TAXGROUPS),
     Agent("Meropenem-vaborbactam (imipenem-relebactam)", "reserve",
           "WHO AWaRe Reserve. The newer boronate inhibitors; metallo-enzymes "
           "defeat them, and the catalogue marks the enzymes and mutations that do too",
           genes=(r"blaCMY-185", r"blaVEB-9"),
+          gene_tokens=("VABORBACTAM", "TANIBORBACTAM", "XERUBORBACTAM"),
           tokens=("VABORBACTAM", "TANIBORBACTAM", "XERUBORBACTAM"),
           applies_to=_ENTEROBACTERALES + ("Pseudomonas",),
-          taxgroups=_BLI_TAXGROUPS),
+          taxgroups=_BORONATE_TAXGROUPS),
     Agent("Cefiderocol", "reserve",
           "WHO AWaRe Reserve. Loss of the cirA/piuA iron transporters is the "
           "route that matters, so this rests on mutations rather than genes",
@@ -196,17 +220,23 @@ AGENTS: tuple[Agent, ...] = (
     Agent("Lefamulin", "reserve",
           "WHO AWaRe Reserve. The pleuromutilin determinants cfr, lsa and vga",
           genes=(r"cfr", r"cfr\(\w\)", r"lsa\(\w\)", r"vga\(\w\)(-\w+)?"),
-          tokens=("PLEUROMUTILIN",)),
+          tokens=("PLEUROMUTILIN",),
+          applies_to=_GRAM_POSITIVE,
+          taxgroups=("Enterococcus_faecium",)),
     Agent("Fosfomycin (IV)", "reserve",
           "WHO AWaRe Reserve. The plasmid-borne fosA variants. Bare fosA is "
           "chromosomal in Klebsiella and Enterobacter, and fosB in the "
-          "staphylococci; neither is counted",
-          genes=(r"fosA\d+(\.\d+)?(_fam)?", r"fosC2", r"fosL\d"),
-          tokens=("FOSFOMYCIN",)),
+          "staphylococci; neither is counted. The target and transporter "
+          "mutations (murA, ptsI, uhpT, glpT) are on the Mutations sheet and "
+          "not here: murA_G257D is in every USA300 and ptsI_V25I in reference "
+          "ST131, so a cell that fired on them would fire on ordinary isolates",
+          genes=(r"fosA\d+(\.\d+)?(_fam)?", r"fosC2", r"fosL\d")),
     Agent("Ceftaroline (ceftobiprole)", "reserve",
-          "WHO AWaRe Reserve. The mecA variant whose PBP2a binds ceftaroline poorly",
-          genes=(r"mecA-ceftar",),
-          tokens=("CEFTAROLINE",)),
+          "WHO AWaRe Reserve. The mecA variant whose PBP2a binds ceftaroline "
+          "poorly. The catalogue reports it under the symbol mecA, so this reads "
+          "the call's own subclass: the gene name mecA-ceftar never reaches a "
+          "report",
+          gene_tokens=("CEFTAROLINE",)),
 )
 
 #: Determinants that belong to a species' own chromosome, so finding one says
@@ -225,7 +255,6 @@ INTRINSIC_TO: dict[str, tuple[str, ...]] = {
     r"vanC\d?(/\d)?": ("Enterococcus gallinarum", "Enterococcus casseliflavus"),
     r"eat\(A\)": ("Enterococcus faecalis",),
     r"blaPDC-\d+": ("Pseudomonas",),
-    r"blaOXA-(51|64|65|66|68|69|71|78|90|91|92|94|95|98)\w*": ("Acinetobacter baumannii",),
     r"icr-Mo": ("Moraxella",),
     r"alm[EFG]": ("Vibrio",),
     r"vanG\w*": ("Clostridioides",),
@@ -309,9 +338,24 @@ def _label(drug_class: str, subclass: str) -> str:
     return f"{drug_class or ''}|{subclass or ''}".upper()
 
 
+def carries(drug_class: str, subclass: str, tokens: Sequence[str]) -> bool:
+    """Whether a catalogue label names one of *tokens* as the antibiotic resisted.
+
+    The label is a set of names separated by slashes and bars, and a token
+    matches a name outright or as the second half of a combination: AVIBACTAM
+    matches "CEFTAZIDIME-AVIBACTAM", because that is avibactam resistance.
+    It does not match the first half -- "CEFTAROLINE-AVIBACTAM" is a word about
+    avibactam, not about the anti-MRSA cephalosporin that heads it.
+    """
+    for part in re.split(r"[/|]", _label(drug_class, subclass)):
+        part = part.strip()
+        if any(part == token or part.endswith("-" + token) for token in tokens):
+            return True
+    return False
+
+
 def _carries(hit: Hit, tokens: Sequence[str]) -> bool:
-    label = _label(hit.drug_class, hit.subclass)
-    return any(token in label for token in tokens)
+    return carries(hit.drug_class, hit.subclass, tokens)
 
 
 def _elsewhere(agent: Agent, species: str) -> bool:
@@ -339,12 +383,18 @@ def flags(result: SampleResult, counted: Sequence[Hit] = ()) -> list[Flag]:
     for agent in AGENTS:
         gene_hit = mutation_hit = None
         for hit in counted:
-            if intrinsic_to(hit.gene, species):
+            # A gene running off the end of a contig is not a finding: the rest of
+            # the workbook strikes such a call through and says loss of function
+            # was not assessed. A red cell naming the change would say otherwise,
+            # on nothing but assembly quality.
+            if intrinsic_to(hit.gene, species) or is_contig_end(hit):
                 continue
             if is_mutation(hit):
                 if agent.tokens and _carries(hit, agent.tokens) and mutation_hit is None:
                     mutation_hit = hit
-            elif agent.genes and _matches(agent.genes, hit.gene) and gene_hit is None:
+            elif gene_hit is None and ((agent.genes and _matches(agent.genes, hit.gene))
+                                       or (agent.gene_tokens
+                                           and _carries(hit, agent.gene_tokens))):
                 gene_hit = hit
         if gene_hit is not None:
             out.append(Flag(agent.name, agent.kind, FLAG, gene_hit.gene,
@@ -360,7 +410,7 @@ def flags(result: SampleResult, counted: Sequence[Hit] = ()) -> list[Flag]:
             where = (f"the point-mutation data for {short} covers "
                      f"{', '.join(agent.taxgroups)}, and this genome was called "
                      f"{species or 'unidentified'}")
-            if agent.genes:
+            if agent.genes or agent.gene_tokens:
                 out.append(Flag(agent.name, agent.kind, GENES_ONLY, "",
                                 f"genes only: the acquired determinants were looked for and "
                                 f"not found, but {where}. Not a clear result."))
@@ -390,6 +440,10 @@ def unclassified(rows: Iterable[tuple[str, str, str]]) -> list[str]:
     for gene, drug_class, subclass in rows:
         label = _label(drug_class, subclass)
         if not any(token in label for token in DRIFT_TOKENS):
+            continue
+        # A gene the catalogue's own subclass classifies needs no name in a list.
+        if any(agent.gene_tokens and carries(drug_class, subclass, agent.gene_tokens)
+               for agent in AGENTS):
             continue
         if _matches(known, gene) or _matches(INTRINSIC_TO, gene) \
                 or _matches(NOT_ON_THEIR_OWN, gene):

@@ -16,9 +16,19 @@ ECOLI = {"dinB": "9", "icdA": "1", "pabB": "15", "polB": "7",
          "putP": "4", "trpA": "9", "trpB": "6", "uidA": "9"}
 
 
+#: The subclass the installed catalogue gives these genes, verified against a real
+#: run's hydra.tsv. The Reserve escalation column reads the subclass rather than a
+#: list of family names, so a fixture without one is not a faithful call.
+SUBCLASSES = {"blaKPC-2": "CARBAPENEM", "blaNDM-1": "CARBAPENEM",
+              "blaOXA-48": "CARBAPENEM", "blaOXA-1": "CEPHALOSPORIN",
+              "mecA": "METHICILLIN", "vanA": "VANCOMYCIN", "fosA": "FOSFOMYCIN",
+              "fosB": "FOSFOMYCIN", "fosA3": "FOSFOMYCIN", "merA": "MERCURY"}
+
+
 def _called(sample, gene, *, start, database="ncbi", element_type="AMR", **kw):
     """A call as a real run makes it: the nucleotide hit plus the AMRFinderPlus
     protein call on the same locus, which is what lets an AMR gene be counted."""
+    kw.setdefault("subclass", SUBCLASSES.get(gene, ""))
     first = _hit(sample, database, gene, start=start, end=start + 881,
                  element_type=element_type, **kw)
     if element_type != "AMR":
@@ -162,3 +172,14 @@ def test_the_gene_headers_carry_their_category(tmp_path):
     sheet = load_workbook(path)["Summary"]
     header = next(c for c in sheet[1] if c.value == "fimH")
     assert "Virulence" in header.comment.text
+
+
+def test_a_run_with_no_counted_gene_does_not_claim_there_were_too_many(tmp_path):
+    """The note said 'too many genes in this run' for a workbook with none: the
+    code could not tell 'dropped for width' from 'no category produced one'."""
+    bare = _genome("X", "Escherichia coli", "ecoli", ECOLI, "43")
+    bare.hits += _called("X", "blaTEM-1", start=1000, coverage=30.0, resolution="PARTIAL")
+    path = excel.write_cumulative_workbook([bare], tmp_path / "c.xlsx")
+    text = " ".join(str(c.value) for row in load_workbook(path)["Summary"].iter_rows()
+                    for c in row if c.value)
+    assert "too many genes" not in text.lower()

@@ -121,7 +121,10 @@ EXPECT = {
               # ptsI_V25I is AMRFinderPlus's own fosfomycin mutation. Nothing
               # else: an ST131 with CTX-M-15 threatens no Reserve agent, and the
               # Gram-positive agents say nothing about an E. coli.
-              "reserve": {"Fosfomycin (IV)": "ptsI_V25I"},
+              # No Reserve-threatened marker: an ESBL and an OXA-1, neither of
+              # which threatens a Reserve agent. ptsI_V25I is a catalogued
+              # fosfomycin mutation, but the column rests on acquired genes.
+              "reserve": {},
               "headline": "ExPEC \u00b7 phylogroup B2"},
     "USA300": {"species": "Staphylococcus aureus", "st": "8",
                # SCCmec IVa carries mecA; the three small plasmids of FPR3757
@@ -132,7 +135,7 @@ EXPECT = {
                # mecA is why this isolate is on a Reserve agent in the first
                # place. erm(C) is streptogramin B only and must NOT raise
                # quinupristin-dalfopristin; fosB and mepA are chromosomal here.
-               "reserve": {"MRSA": "mecA", "Fosfomycin (IV)": "murA_G257D"},
+               "reserve": {"MRSA": "mecA"},
                # USA300 FPR3757 (Diep 2006): ST8/CC8, spa t008, agr group I,
                # PVL positive, capsule serotype 5, immune evasion cluster type
                # B, ACME present, hlb interrupted by the Sa3int prophage.
@@ -511,7 +514,7 @@ def check_reserve_block(genome: str, summary: dict, expect: dict) -> list[str]:
     found = {key: str(value) for key, value in summary.items()
              if isinstance(value, str) and value.startswith("marker found")}
     for agent, determinant in expect.items():
-        said = found.pop(agent, None)
+        said = found.pop(f"Alert: {agent}", None)
         if said is None:
             problems.append(f"{genome}: no Reserve alert for {agent} ({determinant} expected)")
         elif determinant not in said:
