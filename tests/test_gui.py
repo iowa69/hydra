@@ -149,7 +149,9 @@ def test_the_page_does_not_offer_90_as_ncbis_cutoff(app):
     dialog.cancel()
 
 
-def test_a_preset_fills_in_another_tools_cutoffs(app):
+def test_a_preset_fills_in_another_tools_cutoffs(app, monkeypatch):
+    from hydra_win import gui
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
     dialog = app.open_settings()
     assert dialog.preset.get() == "Automatic (recommended)"
     dialog.use_preset("abricate (80% / 80%)")
@@ -158,6 +160,21 @@ def test_a_preset_fills_in_another_tools_cutoffs(app):
     assert dialog.preset.get() == core.CUSTOM_PRESET
     dialog.use_preset("Automatic (recommended)")
     assert dialog.ok() and app.settings == core.Settings()
+
+
+def test_a_preset_does_not_overwrite_a_cutoff_typed_by_hand_unless_asked(app, monkeypatch):
+    """A typed cut-off is the user's own choice. Choosing a preset must ask before
+    it replaces one, and a 'No' leaves the typed value and the box as they were."""
+    from hydra_win import gui
+    asked = []
+    monkeypatch.setattr(gui.messagebox, "askyesno",
+                        lambda *a, **k: asked.append(a) or False)
+    dialog = app.open_settings()
+    dialog.set("identity", "91")
+    dialog.use_preset("abricate (80% / 80%)")
+    assert asked, "the preset must ask before replacing a typed cut-off"
+    assert dialog.vars["identity"].get() == "91"
+    assert dialog.preset.get() == core.CUSTOM_PRESET
 
 
 def test_contradicting_settings_are_explained(app):

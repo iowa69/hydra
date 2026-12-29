@@ -306,6 +306,8 @@ def test_frameshift_is_named_as_amrfinderplus_does():
         detail, contig, isolate_cds = _frameshift(strand, delete_at)
         assert detail.call_type == "disruption_frameshift"
         assert detail.base_change == "net 1-bp deletion"
+        # A sentence that reads "is frameshifted by a frameshift" says it twice.
+        assert "frameshifted by a frameshift" not in detail.description
         # The protein change is what translating the isolate gene gives.
         from hydra_amr.utils import translate
         product = translate(isolate_cds, False)

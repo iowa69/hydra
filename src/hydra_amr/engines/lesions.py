@@ -869,7 +869,11 @@ def describe_disruption(hit: Hit, evidence: dict, contigs: Mapping[str, str],
                 event = "a frameshift (the downstream part of the gene does not align, so the " \
                         "size of the indel is not measurable)"
                 detail.base_change = "indel size not measurable"
-            detail.description = (f"{gene} is frameshifted by {event}: the reading frame from the "
+            # "is frameshifted by a frameshift" said it twice: the unmeasurable-size
+            # branch names the event itself, so it reads "has" instead.
+            lead = (f"{gene} has {event}" if event.startswith("a frameshift")
+                    else f"{gene} is frameshifted by {event}")
+            detail.description = (f"{lead}: the reading frame from the "
                                   f"start codon follows the reference for {intact} of {length} "
                                   f"residues ({100.0 * intact / length:.0f}%), then reads "
                                   f"{ter - 1} novel residue{'s' if ter - 1 != 1 else ''} and "

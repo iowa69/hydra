@@ -151,8 +151,8 @@ def test_genome_workbook(tmp_path):
     assert summary["Species"] == "Klebsiella pneumoniae"
     assert summary["MLST ST"] == "11"
     assert summary["Carbapenemase"] == "yes"
-    assert summary["AMR genes"] == 2  # KPC and SHV; the CARD KPC call is redundant
-    assert summary["Point mutations / disruptions"] == 1
+    assert summary["AMR genes (distinct, n)"] == 2  # KPC and SHV; the CARD KPC call is redundant
+    assert summary["Point mutations / disruptions (distinct, n)"] == 1
     assert summary["Point mutations / disruptions (names)"] == "gyrA_S83I (quinolone resistance)"
     assert summary["gyrA_S83I"].startswith("gyrA codon 83 reads ATC")
 
@@ -183,7 +183,7 @@ def test_cumulative_workbook(tmp_path):
     by_name = {r["Assembly"]: r for r in matrix}
     assert by_name["g1"]["blaKPC-2"] == 100.0
     assert by_name["g2"]["blaKPC-2"] is None
-    assert by_name["g1"]["AMR genes (n)"] == 2 and by_name["g2"]["AMR genes (n)"] == 1
+    assert by_name["g1"]["AMR genes (distinct, n)"] == 2 and by_name["g2"]["AMR genes (distinct, n)"] == 1
     assert "KPC-2" not in by_name["g1"]  # redundant calls stay out of matrices
     ws = wb["AMR_matrix"]
     header = [c.value for c in ws[2]]

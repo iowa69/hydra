@@ -288,7 +288,7 @@ contains:
 
 | Sheet | Contents |
 | --- | --- |
-| `Summary` | One row per assembly: the headline organism typing, every typing call, each mutation and its resistance, the stress genes in a column of their own, and the full path of the assembly |
+| `Summary` | One row per assembly: the headline organism typing, every typing call, the last-line antibiotic markers (when any are found or not fully assessed), one column per gene and per MLST locus holding a presence/absence or the change, and the full path of the assembly |
 | `AMR_matrix` | Assembly × gene matrix of the counted AMR genes and the stress genes, colour-coded by identity, with the drug class above each gene. *AMR genes (n)* is the Summary's count |
 | `AMR_to_check` | Every AMR, stress, virulence and plasmid locus left out of the matrices, with its category, its assembly and the reason |
 | `Mutations_matrix` | Assembly × gene; each cell states the change(s) the assembly carries (`S83L; D87N`, `G134AfsTer11`), with every resistance those changes stand for above each gene |

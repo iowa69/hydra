@@ -128,8 +128,8 @@ _TIGECYCLINE_TAXGROUPS = ("Acinetobacter_baumannii", "Enterococcus_faecalis",
 AGENTS: tuple[Agent, ...] = (
     # ---- why a Reserve agent is needed in the first place -------------------
     Agent("MRSA", "escalation",
-          "methicillin resistance: a beta-lactam will not do, so treatment moves "
-          "to vancomycin and the Reserve agents beyond it",
+          "methicillin resistance (PBP2a gene family): beta-lactam agents are not "
+          "expected to be active. Confirm by cefoxitin screen or a PBP2a test",
           genes=(r"mec[ABCD]\d?",)),
     Agent("VRE", "escalation",
           "acquired vancomycin resistance, which leaves linezolid and daptomycin "
@@ -208,7 +208,8 @@ AGENTS: tuple[Agent, ...] = (
           taxgroups=_CEFIDEROCOL_TAXGROUPS),
     Agent("Plazomicin", "reserve",
           "WHO AWaRe Reserve. The 16S methyltransferases (armA, rmtB and kin) "
-          "take out every aminoglycoside including plazomicin",
+          "confer high-level resistance to aminoglycosides, including plazomicin. "
+          "Confirm by susceptibility testing",
           genes=(r"aac\(2'\)-Ia", r"aph\(2''\)-IVa", r"grdA", r"armA", r"rmt[A-H]\d*"),
           tokens=("PLAZOMICIN",)),
     Agent("Quinupristin-dalfopristin", "reserve",
@@ -227,7 +228,7 @@ AGENTS: tuple[Agent, ...] = (
           "WHO AWaRe Reserve. The plasmid-borne fosA variants. Bare fosA is "
           "chromosomal in Klebsiella and Enterobacter, and fosB in the "
           "staphylococci; neither is counted. The target and transporter "
-          "mutations (murA, ptsI, uhpT, glpT) are on the Mutations sheet and "
+          "mutations (murA, ptsI, uhpT, glpT) are on the mutation sheets and "
           "not here: murA_G257D is in every USA300 and ptsI_V25I in reference "
           "ST131, so a cell that fired on them would fire on ordinary isolates",
           genes=(r"fosA\d+(\.\d+)?(_fam)?", r"fosC2", r"fosL\d")),

@@ -103,9 +103,8 @@ PARTIAL_FONT = Font(italic=True)
 #: greyed and struck through wherever a reader meets only a single cell of it
 #: (a matrix cell, a pivot cell), as well as saying so in words.
 NOT_CONFIRMED_FONT = Font(italic=True, strike=True, color="7F7F7F")
-#: ``Hit.resolution`` for such a row, and the test for it. Both live in calls.py
-#: so that the workbook and the Reserve flags apply one rule, not two copies.
-CONTIG_END_RESOLUTION = confidence.CONTIG_END_RESOLUTION
+#: The contig-end test lives in calls.py so the workbook and the Reserve flags
+#: apply one rule.
 is_contig_end = confidence.is_contig_end
 
 
@@ -502,10 +501,10 @@ def write_hit_table(ws: Worksheet, hits: Sequence[Hit], *, leading: Sequence[tup
 
 # ---------------------------------------------------------------- summaries
 SCORE_LABELS = OrderedDict([
-    ("resistance_score", "Resistance score (0-3)"),
+    ("resistance_score", "Gram-negative resistance score (0-3)"),
     ("has_esbl", "ESBL"),
     ("has_carbapenemase", "Carbapenemase"),
-    ("has_colistin_resistance", "Colistin resistance"),
+    ("has_colistin_resistance", "Colistin marker (gene or mutation)"),
     ("virulence_score", "Virulence score"),
     ("virulence_score_basis", "Virulence score basis"),
 ])
@@ -527,6 +526,38 @@ COUNT_LABELS = OrderedDict([
     (MUTATION, "Point mutations / disruptions"), (VIRULENCE, "Virulence genes"),
     (PLASMID, "Plasmid replicons"), (TYPING, "Serotype loci"),
 ])
+
+
+def count_title(cat: str) -> str:
+    """A count's label. The count is of distinct names, while the sheets have one row
+    per locus, so two copies of one gene are two rows and one in the count."""
+    return f"{COUNT_LABELS[cat]} (distinct, n)"
+
+
+#: Written instead of 0 or "none" where nothing was searched.
+NOT_SCREENED = "not screened"
+
+
+def not_screened(result: SampleResult, cat: str, missing: dict | None) -> bool:
+    """Whether a database this category rests on was not installed for the run."""
+    missing = missing or {}
+    if cat in (AMR, STRESS):  # either AMRFinderPlus search finds these
+        return "ncbi" in missing and "protein" in missing
+    if cat == VIRULENCE:
+        coli = result.species and result.species.genus in ("Escherichia", "Shigella")
+        return "vfdb" in missing or bool(coli and "ecoli_vf" in missing)
+    if cat == MUTATION:
+        # Point mutations are catalogued per organism, so a species AMRFinderPlus
+        # has no organism for is not screened for them however complete the
+        # database is. result.species.organism is the organism actually used,
+        # including one the run was given with -O.
+        return "protein" in missing or not (result.species and result.species.organism)
+    return {PLASMID: "plasmidfinder", TYPING: "ecoh"}.get(cat) in missing
+
+
+def count_value(result: SampleResult, cat: str, count: int, missing: dict | None):
+    """A count, or "not screened" for a 0 that no search stands behind."""
+    return NOT_SCREENED if not count and not_screened(result, cat, missing) else count
 
 
 def _yes_no(value):
@@ -750,11 +781,15 @@ def headline(result: SampleResult, missing: dict | None = None) -> dict:
         f"ST{st}" if st != "-" else "-")
     if st == "-" and missing and "pubmlst" in missing:
         mlst = "not typed (no PubMLST)"
+    # The table says what the workbook says: a 0 no search stands behind would
+    # read in the window as "none found".
+    shown = {cat: count_value(result, cat, counts[cat], missing)
+             for cat in (AMR, MUTATION, VIRULENCE, PLASMID)}
     return {"species": species_text(result), "mlst": mlst,
             "typing": typing_headline(result) or organism_typing_absence(result),
-            "amr": counts[AMR],
-            "mutations": counts[MUTATION], "virulence": counts[VIRULENCE],
-            "plasmids": counts[PLASMID]}
+            "amr": shown[AMR],
+            "mutations": shown[MUTATION], "virulence": shown[VIRULENCE],
+            "plasmids": shown[PLASMID]}
 
 
 def organism_typing_absence(result: SampleResult) -> str:
@@ -869,6 +904,18 @@ def flag_column_title(agent: reserve.Agent) -> str:
     return f"Alert: {agent.name}"
 
 
+def score_value(result: SampleResult, key: str):
+    """A Scores cell. A colistin "yes" resting on mutations alone says so."""
+    value = _yes_no(result.scores.get(key, ""))
+    if key == "has_colistin_resistance" and value == "yes":
+        # Ask the scoring rule about one call at a time, so this cannot drift from it.
+        behind = [hit for hit in counted_hits(result)
+                  if resistance_score([hit])[1]["colistin"]]
+        if behind and all(category(hit) == MUTATION for hit in behind):
+            return "yes (mutation, to confirm)"
+    return value
+
+
 def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> None:
     ws.cell(row=1, column=1, value=f"HYDRA-Win report: {result.sample}").font = TITLE_FONT
     row = 3
@@ -878,15 +925,27 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
             row = _kv(ws, row, name, impact, colour=MISSING_FILL)
         row += 1
     # Before anything else: the antibiotics this genome's markers bear on.
-    fired = reserve.fired(result, counted_hits(result))
-    if fired:
-        row = _section(ws, row, "Reserve alerts")
+    flags_for_genome = reserve.flags(result, counted_hits(result))
+    fired = [f for f in flags_for_genome if f.level in (reserve.FLAG, reserve.CHECK)]
+    not_assessed = [f for f in flags_for_genome
+                    if f.level in (reserve.GENES_ONLY, reserve.NOT_ASSESSED)]
+    if fired or not_assessed:
+        row = _section(ws, row, "Last-line antibiotic markers (not a susceptibility result)")
+        if not fired:
+            row = _kv(ws, row, "Markers", "none found")
         for flag in fired:
             # Prefixed for the same reason the cumulative column is: the Scores
             # section below writes a row called Carbapenemase too, and a reader --
             # or a dict built from this sheet -- cannot tell the two apart.
             row = _kv(ws, row, f"Alert: {flag.agent}", flag.why,
                       colour=FLAG_FILLS.get(flag.level))
+        if not_assessed:
+            # Silence reads as all clear, so a drug the mutation data does not cover
+            # for this species is named rather than left out.
+            names = "; ".join(f.agent for f in not_assessed)
+            row = _kv(ws, row, "Not fully assessed",
+                      f"{names}. The point-mutation data does not cover this species; "
+                      "this is not a susceptibility result.")
         row += 1
     row = _section(ws, row, "Identification")
     row = _kv(ws, row, "Assembly", result.sample)
@@ -910,7 +969,7 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
     row = _section(ws, row, "Scores")
     for key, title in SCORE_LABELS.items():
         if key in result.scores:
-            row = _kv(ws, row, title, result.scores[key])
+            row = _kv(ws, row, title, score_value(result, key))
 
     row += 1
     row = _section(ws, row, "Counts (distinct genes, primary calls)")
@@ -919,7 +978,9 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
     to_check = amr_to_check(result)
     other = other_catalogue_genes(result)
     for cat, title in COUNT_LABELS.items():
-        row = _kv(ws, row, title, counts[cat], colour=CATEGORY_COLOURS[cat])
+        value = count_value(result, cat, counts[cat], info.missing_analyses)
+        row = _kv(ws, row, count_title(cat), value,
+                  colour=MISSING_FILL if value == NOT_SCREENED else CATEGORY_COLOURS[cat])
         if cat == AMR:
             row = _kv(ws, row, TO_CHECK_TITLE, len(to_check),
                       colour=CHECK_FILL if to_check else None)
@@ -931,8 +992,9 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
     row = _section(ws, row, "Detected (primary calls)")
     for cat in (AMR, STRESS, MUTATION, VIRULENCE, PLASMID):
         genes = mutation_lines(result) if cat == MUTATION else primary_genes(result, cat)
+        empty = NOT_SCREENED if not_screened(result, cat, info.missing_analyses) else "none"
         row = _kv(ws, row, f"{COUNT_LABELS[cat]} (names)",
-                  ("; " if cat == MUTATION else ", ").join(genes) if genes else "none")
+                  ("; " if cat == MUTATION else ", ").join(genes) if genes else empty)
         if cat == AMR:
             row = _kv(ws, row, f"{TO_CHECK_TITLE} (names)", "; ".join(to_check) or "none",
                       colour=CHECK_FILL if to_check else None)
@@ -945,7 +1007,9 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
     row = _section(ws, row, "Point mutations and gene disruptions: what changed")
     calls = sort_hits(h for h in result.hits if h.primary and category(h) == MUTATION)
     if not calls:
-        row = _kv(ws, row, "Point mutations / disruptions", "none detected")
+        row = _kv(ws, row, "Point mutations / disruptions",
+                  NOT_SCREENED if not_screened(result, MUTATION, info.missing_analyses)
+                  else "none detected")
     for hit in calls:
         detail = mutation_detail(hit)
         text = (detail.description or mutation_summary(hit)) if detail is not None \
@@ -1365,6 +1429,11 @@ def write_genome_workbook(result: SampleResult, path: Path, info: RunInfo | None
             write_hit_table(wb.create_sheet(sheet), ok + check, labels=grade)
         else:
             write_hit_table(wb.create_sheet(sheet), chosen)
+    for sheet, cats in SHEET_CATEGORIES.items():
+        # Headers alone would read as "searched, nothing found".
+        if wb[sheet].max_row == 1 and not_screened(result, cats[0], info.missing_analyses):
+            wb[sheet].cell(row=2, column=1,
+                           value=f"{NOT_SCREENED}: database not installed (see Summary)")
     write_typing(wb.create_sheet("Typing"), result)
     # Labels are keyed by id(hit), so judging the engine's own ordering (the
     # one every other sheet is built from) does not change this sheet's rows.
@@ -1509,6 +1578,27 @@ def summary_gene_fill(cat: str, hits: Sequence[Hit]) -> str:
                 if colour in colours)
 
 
+def _gene_titles(genes: Sequence[tuple[str, str, str]], taken: Sequence[str]) -> list[str]:
+    """The header of each gene column, distinct from every other header.
+
+    A gene named like an MLST locus or a typing column, or one gene in two
+    categories, would otherwise give two columns one header, and a reader keying
+    the sheet by header loses a value. Such a gene is labelled with its category
+    in brackets; the header comment still says it in full.
+    """
+    raw = [gene for _cat, _cls, gene in genes]
+    clash = {gene for gene in raw if raw.count(gene) > 1 or gene in taken}
+    seen = set(taken)
+    out: list[str] = []
+    for cat, _cls, gene in genes:
+        title = f"{gene} ({cat.lower()})" if gene in clash else gene
+        while title in seen:
+            title = f"{title} (2)"
+        seen.add(title)
+        out.append(title)
+    return out
+
+
 def cumulative_summary_rows(results: Sequence[SampleResult],
                             missing: dict | None = None) -> tuple[list[str], list[list]]:
     typing_schemes: list[tuple[str, str]] = []
@@ -1520,16 +1610,15 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
     schemes_in_run = len({scheme for scheme, _ in loci})
     genes = summary_gene_columns(results)
     cells = summary_gene_cells(results)
-    titles = (["Assembly", "Species", "Species confidence", "MLST scheme", "ST"]
-              + [mlst_locus_title(scheme, locus, schemes_in_run) for scheme, locus in loci]
-              + ["Organism typing (headline)"]
-              + [_scheme_column(results, *key) for key in typing_schemes]
-              + list(SCORE_LABELS.values())
-              + [COUNT_LABELS[c] + " (n)" for c in COUNT_LABELS] + ["AMR drug classes (n)"]
-              + [TO_CHECK_TITLE, OTHER_TITLE]
-              + [flag_column_title(agent) for agent in reserve.AGENTS]
-              + [gene for _cat, _cls, gene in genes]
-              + list(SUMMARY_TAIL))
+    fixed = (["Assembly", "Species", "Species confidence", "MLST scheme", "ST"]
+             + [mlst_locus_title(scheme, locus, schemes_in_run) for scheme, locus in loci]
+             + ["Organism typing (headline)"]
+             + [_scheme_column(results, *key) for key in typing_schemes]
+             + list(SCORE_LABELS.values())
+             + [count_title(c) for c in COUNT_LABELS] + ["AMR drug classes (n)"]
+             + [TO_CHECK_TITLE, OTHER_TITLE]
+             + [flag_column_title(agent) for agent in reserve.AGENTS])
+    titles = fixed + _gene_titles(genes, fixed + list(SUMMARY_TAIL)) + list(SUMMARY_TAIL)
     rows = []
     for result in results:
         typing = {(t.organism, t.scheme): t for t in result.typing}
@@ -1544,8 +1633,9 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
             t = typing.get(key)
             row.append(("not determined" if key[0] in not_run else "") if t is None else (
                 t.call if t.lineage in ("-", "", None) else f"{t.call} ({t.lineage})"))
-        row += [_yes_no(result.scores.get(key, "")) for key in SCORE_LABELS]
-        row += [counts[c] for c in COUNT_LABELS] + [len(amr_classes(result))]
+        row += [score_value(result, key) for key in SCORE_LABELS]
+        row += [count_value(result, c, counts[c], missing) for c in COUNT_LABELS]
+        row += [len(amr_classes(result))]
         # The two columns that are not plain gene lists stay: they carry a reason
         # for each gene, which a matrix cell cannot.
         row += ["; ".join(amr_to_check(result)),
@@ -1718,11 +1808,11 @@ def _fit_rotated(ws: Worksheet, row: int, first: int, texts: Sequence[str]) -> N
 
 
 def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[str],
-                 title: str) -> int:
+                 title: str, missing: dict | None = None) -> int:
     columns, cells = matrix_data(results, cats)
     # The AMR count is the Summary's own, so the two can never disagree; the
     # stress genes beside them have columns but are not resistance genes.
-    lead = ["Assembly", "Species", "ST", "AMR genes (n)" if AMR in cats else "Genes (n)"]
+    lead = ["Assembly", "Species", "ST", "AMR genes (distinct, n)" if AMR in cats else "Genes (distinct, n)"]
     first = len(lead) + 1
     # Row 1: drug class above each gene; row 2: the header proper.
     for c, label in enumerate(lead, start=1):
@@ -1740,6 +1830,7 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
     for r, result in enumerate(results, start=3):
         per = cells.get(result.sample, {})
         count = category_counts(result)[AMR] if AMR in cats else len(per)
+        count = count_value(result, cats[0], count, missing)
         lead_values = [result.sample, result.species.name, result.mlst.sequence_type, count]
         for c, value in enumerate(lead_values, start=1):
             cell = ws.cell(row=r, column=c, value=_clean(value))
@@ -1766,7 +1857,7 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
     ws.column_dimensions["B"].width = 26
     ws.column_dimensions["C"].width = 8
     ws.column_dimensions["D"].width = 9
-    if not columns:
+    if not columns and not all(not_screened(r, cats[0], missing) for r in results):
         ws.cell(row=3 + len(results), column=1,
                 value="No gene of this category is counted in any assembly. Any that were "
                       "found but not counted are on AMR_to_check.").font = Font(italic=True)
@@ -1802,7 +1893,8 @@ def _residue_number(hit: Hit) -> int:
     return int(match.group(0)) if match else 0
 
 
-def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title: str) -> int:
+def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title: str,
+                          missing: dict | None = None) -> int:
     """Assemblies x genes; each cell states the change(s) the assembly carries."""
     columns, cells = mutation_matrix_data(results)
     lead = ["Assembly", "Species", "ST", "Mutations (n)"]
@@ -1826,7 +1918,7 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
         60, 15 * max((_lines(resistance, 16) for resistance, _gene in columns), default=0)))
     for r, result in enumerate(results, start=4):
         per = cells.get(result.sample, {})
-        n = sum(len(v) for v in per.values())
+        n = count_value(result, MUTATION, sum(len(v) for v in per.values()), missing)
         for c, value in enumerate([result.sample, result.species.name, result.mlst.sequence_type,
                                    n], start=1):
             cell = ws.cell(row=r, column=c, value=_clean(value))
@@ -1858,7 +1950,7 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
     ws.column_dimensions["D"].width = 11
     for offset in range(len(columns)):
         ws.column_dimensions[get_column_letter(first + offset)].width = 17
-    if not columns:
+    if not columns and not all(not_screened(r, MUTATION, missing) for r in results):
         ws.cell(row=4 + len(results), column=1,
                 value="No point mutations or disruptions in any assembly.").font = Font(italic=True)
     return len(columns)
@@ -1877,7 +1969,7 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
         for c, value in enumerate(values, start=1):
             cell = ws.cell(row=r, column=c, value=value)
             cell.border = CELL_BORDER
-    ws.freeze_panes = "B2"
+    ws.freeze_panes = "C2"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(titles))}{len(rows) + 1}"
     _autosize(ws, maximum=60)
     # The gene block: a narrow rotated column each, the header filled in its
@@ -1945,9 +2037,11 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
 
     for sheet, cats in MATRICES:
         if MUTATION in cats:
-            write_mutation_matrix(wb.create_sheet(sheet), results, sheet.replace("_", " "))
+            write_mutation_matrix(wb.create_sheet(sheet), results, sheet.replace("_", " "),
+                                  info.missing_analyses)
         else:
-            write_matrix(wb.create_sheet(sheet), results, cats, sheet.replace("_", " "))
+            write_matrix(wb.create_sheet(sheet), results, cats, sheet.replace("_", " "),
+                         info.missing_analyses)
         if sheet == "AMR_matrix":
             rows_left, labels = [], {}
             for result in results:

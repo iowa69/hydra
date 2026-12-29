@@ -73,7 +73,7 @@ def test_the_summary_counts_only_confident_genes(tmp_path):
                                        databases=("ncbi", "protein", "card"))
     summary = {r[0]: r[1] for r in load_workbook(path)["Summary"].iter_rows(values_only=True)
                if r[0]}
-    assert summary["AMR genes"] == 2                       # KPC and SHV, not TEM
+    assert summary["AMR genes (distinct, n)"] == 2                       # KPC and SHV, not TEM
     assert summary["AMR genes (names)"] == "blaSHV-11, blaKPC-2"   # contig order
     assert summary[excel.TO_CHECK_TITLE] == 1
     assert summary[f"{excel.TO_CHECK_TITLE} (names)"] == \
@@ -113,7 +113,7 @@ def test_the_cumulative_summary_lists_what_to_check(tmp_path):
                                            tmp_path / "Cumulative_results.xlsx",
                                            excel.RunInfo(app_version="test"))
     rows = {r["Assembly"]: r for r in _table(load_workbook(path)["Summary"])}
-    assert rows["g1"]["AMR genes (n)"] == 2
+    assert rows["g1"]["AMR genes (distinct, n)"] == 2
     assert rows["g1"][excel.TO_CHECK_TITLE] == "blaTEM-1 (partial: 72% of the reference gene)"
     assert rows["g2"][excel.TO_CHECK_TITLE] in ("", None)
 
@@ -256,7 +256,7 @@ def _summary(tmp_path, result):
 
 def test_a_gene_only_another_catalogue_reports_is_not_counted(tmp_path):
     _, summary = _summary(tmp_path, _with_megares_only())
-    assert summary["AMR genes"] == 2
+    assert summary["AMR genes (distinct, n)"] == 2
     assert "ACRA" not in summary["AMR genes (names)"]
     assert summary[excel.OTHER_TITLE] == 1
     assert summary[f"{excel.OTHER_TITLE} (names)"] == "ACRA (megares)"
@@ -288,7 +288,7 @@ def test_the_cumulative_summary_lists_other_catalogues_only(tmp_path):
                                            tmp_path / "Cumulative_results.xlsx",
                                            excel.RunInfo(app_version="test"))
     rows = {r["Assembly"]: r for r in _table(load_workbook(path)["Summary"])}
-    assert rows["g1"]["AMR genes (n)"] == 2
+    assert rows["g1"]["AMR genes (distinct, n)"] == 2
     assert rows["g1"][excel.OTHER_TITLE] == "ACRA (megares)"
     assert rows["g2"][excel.OTHER_TITLE] in ("", None)
 

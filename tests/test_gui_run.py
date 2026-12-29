@@ -359,3 +359,22 @@ def test_a_genome_whose_markers_threaten_a_reserve_agent_is_marked(app, tmp_path
     rows = app.table_snapshot()
     assert "alert" in rows[0]["tags"]
     assert "alert" not in rows[1]["tags"]
+
+
+def test_a_failed_rerun_does_not_keep_the_alert_tint_of_the_run_before(app, tmp_path, monkeypatch):
+    """A row that was alerted and is then run again must not keep the red tint
+    from the earlier result once the new run has failed: the tint would claim a
+    result that this run did not produce."""
+    import test_excel_matrix as matrix
+    files = [assembly(tmp_path / "A.fasta")]
+    app.add_paths(files)
+    flagged = matrix._usa300(genes=("mecA",))
+
+    def analyse(inputs, outdir, *, on_genome, **_kwargs):
+        on_genome(event(inputs[0], "done", result=flagged))
+        on_genome(event(inputs[0], "failed", error="boom"))
+        return result(list(inputs), outdir)
+
+    run(app, monkeypatch, tmp_path / "out", analyse)
+    rows = app.table_snapshot()
+    assert "alert" not in rows[0]["tags"]

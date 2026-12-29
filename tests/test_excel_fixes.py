@@ -335,7 +335,7 @@ def test_stress_genes_are_not_among_the_amr_genes(tmp_path):
                             element_type="STRESS", drug_class="MERCURY"))
     sheet = _cumulative(tmp_path, result, _result("g2"))["Summary"]
     row = _table(sheet)[0]
-    assert row["AMR genes (n)"] == 2 and row["Stress genes (biocide/metal/heat) (n)"] == 1
+    assert row["AMR genes (distinct, n)"] == 2 and row["Stress genes (biocide/metal/heat) (distinct, n)"] == 1
     assert row["merA"] == 100.0 and row["blaKPC-2"] == 100.0
     # Each gene column says which category it belongs to, so merA cannot be read
     # as one of the two AMR genes.

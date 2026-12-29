@@ -271,7 +271,6 @@ def test_a_gene_cut_by_a_contig_end_raises_nothing():
     disruption and that loss of function was not assessed. A red cell reading
     'cirA_N467MfsTer15' would say the opposite, on assembly quality alone."""
     hit = _mut("cirA", "N467MfsTer15", drug_class="CEFIDEROCOL", subclass="CEFIDEROCOL")
-    object.__setattr__(hit, "resolution", "CONTIG_END") if False else None
     hit.resolution = "CONTIG_END"
     flags = reserve.flags(_result("Klebsiella pneumoniae", "Klebsiella_pneumoniae"), [hit])
     assert _fired(flags) == set()
@@ -305,3 +304,55 @@ def test_fosfomycin_rests_on_its_acquired_genes():
     assert ("Fosfomycin (IV)", "check") not in _fired(flags)
     assert ("Fosfomycin (IV)", "flag") in _fired(
         reserve.flags(_result("Klebsiella pneumoniae"), [_gene("fosA3")]))
+
+
+# ---------------------------------------------------------------- guards for the fix pass
+def test_a_gene_resistant_to_a_new_bli_raises_the_boronate_flag():
+    """The boronate agent reads its token off an acquired gene's own label too: a
+    metallo-enzyme the catalogue marks as defeating taniborbactam."""
+    flags = reserve.flags(_result("Klebsiella pneumoniae", "Klebsiella_pneumoniae"),
+                          [_gene("blaNDM-30", drug_class="BETA-LACTAM",
+                                 subclass="CARBAPENEM/TANIBORBACTAM")])
+    assert ("Meropenem-vaborbactam (imipenem-relebactam)", "flag") in _fired(flags)
+
+
+def test_lefamulin_does_not_apply_to_gram_negatives():
+    """Lefamulin is a pleuromutilin for Gram-positives. Against an Escherichia it
+    must not read as a clear result for a drug nobody would give it for."""
+    levels = _levels(reserve.flags(_result("Escherichia coli", "Escherichia"), []))
+    assert levels["Lefamulin"] == "clear"   # not "genes only": the drug is not used here
+
+
+def test_colistin_does_not_apply_to_gram_positives():
+    levels = _levels(reserve.flags(_result("Staphylococcus aureus",
+                                           "Staphylococcus_aureus"), []))
+    assert levels["Colistin (polymyxin B)"] == "clear"
+
+
+def test_a_call_whose_mutation_is_a_contig_end_raises_nothing_even_if_marked_complete():
+    """The contig-end rule has two signals: the resolution, and the mutation's own
+    call type. Either one alone must keep the call out of the flags."""
+    hit = _mut("cirA", "N467MfsTer15", drug_class="CEFIDEROCOL", subclass="CEFIDEROCOL")
+    hit.mutation.call_type = "contig_end"
+    assert hit.resolution != "CONTIG_END"
+    flags = reserve.flags(_result("Klebsiella pneumoniae", "Klebsiella_pneumoniae"), [hit])
+    assert _fired(flags) == set()
+
+
+def test_a_mecA_that_is_ceftaroline_resistant_raises_the_ceftaroline_flag():
+    """The catalogue reports the ceftaroline-binding PBP2a as mecA, with the
+    subclass naming ceftaroline: the gene route must read the subclass."""
+    flags = reserve.flags(_result("Staphylococcus aureus", "Staphylococcus_aureus"),
+                          [_gene("mecA", drug_class="BETA-LACTAM",
+                                 subclass="CEFTAROLINE/METHICILLIN")])
+    assert ("Ceftaroline (ceftobiprole)", "flag") in _fired(flags)
+
+
+def test_no_agent_text_gives_treatment_advice():
+    """The explanations say what a marker is, not what to prescribe. Treatment is
+    the clinician's decision, and an explanation that prescribes one is a claim
+    the software cannot back."""
+    for agent in reserve.AGENTS:
+        text = agent.about.lower()
+        assert "treatment" not in text, agent.name
+        assert "take out" not in text, agent.name

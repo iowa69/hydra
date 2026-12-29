@@ -100,9 +100,11 @@ def test_a_beta_lactamase_that_is_not_a_carbapenemase_raises_nothing():
     and the AmpCs must stay out of the escalation column."""
     rows = {gene: subclass for gene, _cls, subclass in _catalogue_rows()}
     for gene in ("blaTEM-1", "blaCTX-M-15", "blaSHV-12", "blaOXA-1", "blaCMY-2"):
-        assert "CARBAPENEM" not in (rows.get(gene) or "").upper(), gene
+        # A missing gene would pass vacuously: the catalogue must hold it.
+        assert gene in rows, f"{gene} is no longer in the catalogue"
+        assert "CARBAPENEM" not in rows[gene].upper(), gene
         assert _fired_for([gene], "Klebsiella pneumoniae", "Klebsiella_pneumoniae",
-                          subclass=rows.get(gene) or "") == set()
+                          subclass=rows[gene]) == set()
 
 
 @pytest.mark.parametrize("gene", ["blaOXA-72", "blaGES-5", "blaGES-24", "blaOXA-162",

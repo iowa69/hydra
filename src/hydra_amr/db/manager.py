@@ -1134,7 +1134,8 @@ def download_bundle(url: str, destination: Path) -> Path:
                     written += len(block)
                     if total:
                         LOG.debug("  %s / %s", human_bytes(written), human_bytes(total))
-    except urllib.error.URLError as exc:
+    # urlopen raises ValueError, not URLError, for a URL it cannot parse.
+    except (urllib.error.URLError, ValueError) as exc:
         raise HydraError(
             f"could not download {url}: {exc}\n"
             f"If this machine has no network access, build a bundle on one that does:\n"

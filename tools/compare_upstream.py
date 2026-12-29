@@ -63,7 +63,7 @@ def main(argv):
             "Species": sample["species"]["name"],
             "MLST scheme": sample["mlst"]["scheme"],
             "MLST ST": sample["mlst"]["sequence_type"],
-            "Resistance score (0-3)": sample["scores"].get("resistance_score"),
+            "Gram-negative resistance score (0-3)": sample["scores"].get("resistance_score"),
         }
         for label, expected in checks.items():
             if str(summary.get(label)) != str(expected):

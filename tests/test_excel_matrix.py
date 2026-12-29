@@ -124,8 +124,8 @@ def test_the_comma_separated_gene_cells_are_gone():
 
 def test_the_counts_stay():
     titles, rows = excel.cumulative_summary_rows([_ec958_full()])
-    assert rows[0][titles.index("AMR genes (n)")] == 2
-    assert rows[0][titles.index("Virulence genes (n)")] == 2
+    assert rows[0][titles.index("AMR genes (distinct, n)")] == 2
+    assert rows[0][titles.index("Virulence genes (distinct, n)")] == 2
 
 
 def test_virulence_genes_are_in_the_summary_too():
@@ -183,3 +183,14 @@ def test_a_run_with_no_counted_gene_does_not_claim_there_were_too_many(tmp_path)
     text = " ".join(str(c.value) for row in load_workbook(path)["Summary"].iter_rows()
                     for c in row if c.value)
     assert "too many genes" not in text.lower()
+
+
+def test_no_two_columns_of_the_cumulative_summary_share_a_header():
+    """A gene named like an MLST locus, or one gene in two categories, used to
+    give two columns the same header. A reader keying the sheet by header then
+    loses one of the two values. The category now tells them apart."""
+    genome = _genome("X", "Staphylococcus aureus", "saureus", SAUREUS, "8",
+                     organism="Staphylococcus_aureus", genes=("tpi", "acrB"),
+                     virulence=("acrB",))
+    titles, _rows = excel.cumulative_summary_rows([genome])
+    assert len(titles) == len(set(titles)), [t for t in titles if titles.count(t) > 1]

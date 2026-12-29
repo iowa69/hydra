@@ -10,27 +10,77 @@ One release for every platform: the Windows application and the `hydra` command 
 
 **What's new in 1.5.1**
 
-- **Reserve alerts.** Every report now says which last-line antibiotics the
+- **Reserve alerts.** Each HYDRA-Win report says which last-line antibiotics the
   assembly's markers bear on: the WHO AWaRe Reserve agents, plus MRSA, VRE and
   carbapenemases, which are not Reserve agents but are why a patient is on one.
-  An acquired gene is a flag; a point mutation is a flag to confirm. A species
-  the mutation data never covered says so rather than leaving a blank that would
-  read as "none". The determinants are a curated list, not a search of the
+  An acquired gene is a flag; a point mutation is a flag to confirm. In the
+  cumulative workbook, a species the mutation data never covered reads "genes
+  only" or "not assessed" rather than a blank that would read as "none"; a
+  single genome's report lists only the alerts that fired. The determinants are a curated list, not a search of the
   catalogue's labels: `optrA` is labelled `OXAZOLIDINONE` and would otherwise be
   missed, and `blaSHV-12` is labelled `CEFIDEROCOL` and would otherwise fire on
   every SHV-12 *Klebsiella*.
-- **`Cumulative_results.xlsx` is a matrix.** The Summary held five cells of
+- **HYDRA-Win's `Cumulative_results.xlsx` is a matrix.** The Summary held five cells of
   comma-separated gene names, which cannot be sorted, filtered or compared down a
   column. Each gene now has a column of its own - AMR, stress, mutations,
   virulence and plasmid replicons - and each MLST locus has one too, holding the
   allele. The matrix sheets are unchanged.
 - **The download carries its version in its name.** The Windows zip and the
   folder inside it are now `HYDRA-Win-v1.5.1`, so two versions no longer look
-  alike on disk. Databases a 1.5.0 folder downloaded are still found and reused.
+  alike on disk. Databases a 1.5.0 folder downloaded are not picked up
+  automatically: use **Import from folder** and point it at the old folder.
+
+- **Counts say what they count.** Gene counts are labelled "distinct": each gene
+  name counts once. A database or module that was not run reads "not screened"
+  rather than 0, in the Summary, in the cumulative matrices and in the window's
+  own table. Point mutations read "not screened" for a species no AMRFinderPlus
+  catalogue covers, because none could be looked for. The colistin row reads
+  "Colistin marker (gene or mutation)".
+- **The `hydra` command's switches do what they say.** `screen -d protein`, `-d all`
+  and `-d standard` now run the translated (protein) search, which is slower and
+  reports more rows. `screen --point-mutations` runs the translated search too; on
+  a full *E. coli* genome that takes about 90 seconds. `--no-point-mutations` now
+  also leaves out protein point mutations, which it did not before.
+  `--organism-typing` runs in `screen` when asked, and the command warns when
+  typing cannot run. The no-hits warning names the databases that were searched.
+  `db list NAME` and `db check NAME` act on the database named, and exit with an
+  error if it is not installed, and they accept `--no-banner` like every other
+  command. A threshold given a negative value, which the parser reads as another
+  option, now says to write it as `--min-contig-length=-1`. `-d protein` asks for
+  the translated search on `run` as well, even under a preset that switches it
+  off (`fast`, `virulence`); `--no-protein` still wins.
+  `--min-contig-length` must be 0 or more and
+  `--min-base-quality` 0 to 93; its help says which searches it applies to. Assembly
+  QC, the Mash sketch and organism typing still read the whole file. A malformed
+  `db download --url` now gives the same message as a failed download.
+
+**Known limits in 1.5.1** (planned for 1.5.2)
+
+- **The Scores column still counts ESBL, carbapenemase and colistin only.**
+  A point mutation counts toward colistin, shown as "yes (mutation, to confirm)",
+  while the Reserve section also marks it "to confirm". Whether a mutation alone
+  should count is still being decided.
+- **Layout.** Column and sheet order, and the explanatory first rows of the
+  detail sheets, follow the order the code was written in rather than the
+  order a reader needs. Typing identifiers such as `AbST` appear without names.
+- **Settings are not remembered between runs.** The results folder, the
+  cumulative checkbox and every Settings value reset when the app restarts; the
+  cumulative checkbox is on by default, so a user who turns it off must do so
+  again each time.
+- **Reopening Settings froze the window on some Linux desktops; fixed here.**
+  Tk waited without a time limit for the desktop's input method. On Linux, HYDRA-Win
+  no longer uses it, so dead-key accents still type but a composed character such as
+  `é` from `´` and `e` now appears as `´e`, and input-method typing (for example
+  Chinese or Japanese) does not work in the Linux window. Windows does not use that
+  path. The reopen test runs on Windows in the release build, but the packaged
+  program has not been opened and closed by hand on Windows.
+- **Clinical interpretation is not validated here.** The resistance calls rest
+  on AMRFinderPlus and the WHO AWaRe Reserve list. They need checking against
+  phenotypic results from your laboratory before they are used for decisions.
 
 **What's new since 1.4.0**
 
-- **HYDRA-Win moved here** from its own repository, and its version number follows Hydra's: 1.5.0 comes after HYDRA-Win 0.7.0. Databases an earlier HYDRA-Win downloaded are reused.
+- **HYDRA-Win moved here** from its own repository, and its version number follows Hydra's: 1.5.0 comes after HYDRA-Win 0.7.0. Databases an earlier HYDRA-Win downloaded can be brought in with **Import from folder**.
 - **The `hydra` command now uses the engine HYDRA-Win corrected**, so its results change. Genes are named and counted by AMRFinderPlus's own rules, an allele name needs an exact match, and several wrong calls are fixed. [Every change, with its reason](https://github.com/iowa69/hydra/blob/v1.5.1/docs/engine-changes.txt). The performance figures in the README were measured with 1.4.0 and have not been re-run.
 - **VFDB comes with Hydra** (the files of 25 December 2026), because its site now refuses automated downloads. The core set stays the default; the full set, with predicted genes, is optional in the `hydra` command: `hydra db download vfdb_full`, then `-d vfdb_full`.
 

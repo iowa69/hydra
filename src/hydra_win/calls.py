@@ -39,23 +39,6 @@ from hydra_amr.config import Thresholds
 from hydra_amr.db.registry import DATABASES
 from hydra_amr.records import Hit
 
-#: ``Hit.resolution`` for a gene cut by a contig end, set upstream by
-#: hydra_amr.engines.lesions.disclose_contig_end().
-CONTIG_END_RESOLUTION = "CONTIG_END"
-
-
-def is_contig_end(hit: Hit) -> bool:
-    """Whether this call's gene runs off the end of its contig.
-
-    Such a call is kept -- hiding it would hide a real finding behind an assembly
-    artefact -- but it is not a confirmed loss of function, and nothing that reads
-    it may let it pass for one. It lives here rather than in excel.py because the
-    workbook and the Reserve flags must apply one rule, not two copies of it.
-    """
-    detail = getattr(hit, "mutation", None)
-    return (hit.resolution == CONTIG_END_RESOLUTION
-            or (detail is not None and detail.call_type == "contig_end"))
-
 #: The confident-call bar (percent). See the module docstring for where each
 #: number comes from.
 CONFIDENT_IDENTITY = 90.0
@@ -257,6 +240,11 @@ def _contig_end(hit: Hit) -> bool:
     detail = getattr(hit, "mutation", None)
     return hit.resolution == "CONTIG_END" or (detail is not None
                                               and detail.call_type == "contig_end")
+
+
+#: Public name for the rule above. The workbook and the Reserve flags both use it,
+#: so a gene cut by a contig end is treated the same everywhere.
+is_contig_end = _contig_end
 
 
 #: A match spanning more of the contig than the reference it covers, by more

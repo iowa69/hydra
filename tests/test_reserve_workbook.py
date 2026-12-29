@@ -48,9 +48,14 @@ def test_an_escalation_marker_is_shown_too(tmp_path):
     assert _rows(book["Summary"])["Alert: MRSA"].startswith("marker found: mecA")
 
 
-def test_a_genome_with_nothing_to_flag_has_no_block(tmp_path):
+def test_a_genome_with_nothing_to_flag_says_what_it_did_not_assess(tmp_path):
+    """Silence reads as all clear. A drug that was not fully assessed for this
+    species must be named, so the absence of an alert is never read as 'none'."""
     book = _write(tmp_path, _genome("g", "Escherichia coli", "blaTEM-1"))
-    assert "Reserve alerts" not in _rows(book["Summary"])
+    rows = _rows(book["Summary"])
+    assert not [key for key in rows if key.startswith("Alert: ")]
+    assert "Meropenem-vaborbactam" in rows["Not fully assessed"]
+    assert "not a susceptibility result" in rows["Not fully assessed"]
 
 
 def test_the_block_never_claims_resistance(tmp_path):
@@ -165,4 +170,4 @@ def test_an_alert_does_not_collide_with_the_score_of_the_same_name(tmp_path):
     result.scores["has_carbapenemase"] = "yes"
     rows = _rows(_write(tmp_path, result)["Summary"])
     assert rows["Alert: Carbapenemase"].startswith("marker found: blaKPC-2")
-    assert rows["Carbapenemase"] in ("yes", "no", True, False)
+    assert rows["Carbapenemase"] == "yes"

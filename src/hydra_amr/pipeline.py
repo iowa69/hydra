@@ -43,6 +43,12 @@ class RunOptions:
     organism_modules: list[str] | None = None
     protein: bool = True
     point_mutations: bool = True
+    #: Point mutations asked for by name (--point-mutations): they are checked
+    #: even where the translated gene search is off.
+    point_mutations_requested: bool = False
+    #: Organism typing asked for by name: it runs even where lineage typing is
+    #: off by default, and says so where it cannot run.
+    organism_typing_requested: bool = False
     reads_genes: bool = True
     #: Type from reads by mapping them to the scheme's loci when no assembly did.
     reads_mlst: bool = True
@@ -65,6 +71,8 @@ class Pipeline:
         self.store = store
         self.options = options
         self._species_identifier: SpeciesIdentifier | None = None
+        #: Databases this run really searched, for the no-hits warning.
+        self._searched: set[str] = set()
 
     def _identifier(self) -> SpeciesIdentifier:
         """One identifier for the run: it loads the scheme table and sketch list once."""
@@ -153,6 +161,7 @@ class Pipeline:
     def run(self, assemblies: dict[str, Path], readsets: dict[str, ReadSet],
             workdir: Path) -> list[SampleResult]:
         started = time.time()
+        self._searched = set()
         workdir = Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
 
@@ -202,6 +211,17 @@ class Pipeline:
         if readsets:
             self._process_reads(readsets, results, organism_by_sample, workdir)
 
+        for sample in readsets:
+            if sample in assemblies:
+                continue
+            if self.options.organism_typing_requested:
+                self._not_done(results[sample], "organism typing was not run: it needs "
+                                                "an assembly (--assemble makes one)")
+            if (self.options.point_mutations_requested
+                    and not self.options.heteroresistance):
+                self._not_done(results[sample], "point mutations were not checked: from "
+                                                "reads they need --heteroresistance")
+
         for result in results.values():
             self._finalise(result)
             result.runtime_seconds = time.time() - started
@@ -226,8 +246,17 @@ class Pipeline:
             LOG.warning("  --organism %s restricts point mutations to that catalogue; "
                         "drop it to let Hydra pick from the species call",
                         self.config.organism)
+        searched = [name for name in self.options.databases if name in self._searched]
+        if "protein" in self._searched and "protein" not in searched:
+            searched.append("protein (point mutations only)")
         LOG.warning("  databases searched: %s (see 'hydra db list')",
-                    ", ".join(self.config.databases) or "none")
+                    ", ".join(searched) or "none")
+
+    @staticmethod
+    def _not_done(result: SampleResult, message: str) -> None:
+        """Record against a sample something that was asked for and not done."""
+        LOG.warning("%s: %s", result.sample, message)
+        result.warnings.append(message)
 
     # ------------------------------------------------------------------ steps
     def _assemble_missing(self, assemblies: dict[str, Path], readsets: dict[str, ReadSet],
@@ -316,24 +345,50 @@ class Pipeline:
                     if DATABASES.get(name) and DATABASES[name].kind == "nucl"]
         want_protein = self.options.protein and "protein" in self.options.databases
 
+        # --point-mutations without the translated gene search (as in "screen")
+        # still needs the protein reference; only the mutation calls are kept.
+        mutations_only = (not want_protein and self.options.point_mutations
+                          and self.options.point_mutations_requested)
+        screened = {piece.sample for piece in batch.id_map.values()}
+
         if nucl_dbs:
+            self._searched.update(nucl_dbs)
             screener = NucleotideScreener(self.store, self.config)
             for sample, hits in screener.screen(batch, nucl_dbs, workdir,
                                                 threads=self.config.threads).items():
                 if sample in results:
                     results[sample].hits.extend(hits)
 
-        if want_protein:
+        if want_protein or mutations_only:
             if not self.store.is_installed("protein"):
-                LOG.warning("protein database not installed; skipping translated search")
+                if want_protein:
+                    LOG.warning("protein database not installed; skipping translated search")
+                if self.options.point_mutations_requested:
+                    for sample in sorted(screened):
+                        self._not_done(results[sample],
+                                       "point mutations were not checked: the protein database "
+                                       "is not installed ('hydra db download protein')")
             else:
+                self._searched.add("protein")
                 protein = ProteinScreener(self.store, self.config)
                 for sample, hits in protein.screen(batch, workdir, organism_by_sample,
                                                    threads=self.config.threads).items():
-                    if sample in results:
-                        results[sample].hits.extend(hits)
+                    if sample not in results:
+                        continue
+                    if mutations_only:
+                        hits = [h for h in hits
+                                if h.resolution == "POINT" or h.method == "DISRUPTX"]
+                    elif not self.options.point_mutations:
+                        hits = [h for h in hits if h.resolution != "POINT"]
+                    results[sample].hits.extend(hits)
                 if self.options.point_mutations:
                     self._dna_mutations(batch, results, organism_by_sample, protein, workdir)
+                if self.options.point_mutations_requested and self.options.point_mutations:
+                    for sample in sorted(screened):
+                        if not organism_by_sample.get(sample):
+                            self._not_done(results[sample],
+                                           "point mutations were not checked: no organism "
+                                           "was determined (pass --organism)")
 
         if self.options.typing and self.store.is_installed("lineage"):
             typer = LineageTyper(self.store, self.config)
@@ -367,7 +422,8 @@ class Pipeline:
         database is not installed is skipped with the reason recorded against
         the sample, so the report says what was not done.
         """
-        if not (self.options.typing and self.options.organism_typing):
+        requested = self.options.organism_typing_requested
+        if not (requested or (self.options.typing and self.options.organism_typing)):
             return
         db_dir = self.store.root / organisms.DB_SUBDIR
         for sample, path in assemblies.items():
@@ -377,6 +433,11 @@ class Pipeline:
             chosen = organisms.select(result.species, result.mlst,
                                       only=self.options.organism_modules)
             if not chosen:
+                if requested:
+                    only = self.options.organism_modules
+                    self._not_done(result, "organism typing was not run: " + (
+                        f"module {', '.join(only)} does not apply to this sample" if only
+                        else "no module applies to this sample's species"))
                 continue
             LOG.info("%s: organism typing with %s", sample,
                      ", ".join(entry.title for entry in chosen))
@@ -503,6 +564,7 @@ class Pipeline:
         reads_only = result.input_type == "reads"
         if nucl_dbs and ((self.options.reads_genes and reads_only)
                          or self.options.reads_variants):
+            self._searched.update(nucl_dbs)
             for db_name in nucl_dbs:
                 handle = self.store.handle(db_name)
                 bam = mapper.align(reads, handle.fasta, bam_dir / f"{sample}.{db_name}.bam",

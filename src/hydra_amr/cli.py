@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import re
 import os
 import shlex
 import sys
@@ -182,18 +183,23 @@ def _add_analysis(parser: argparse.ArgumentParser) -> None:
                        help="assemble read-only samples first (needs skesa or spades.py)")
 
 
-def _add_thresholds(parser: argparse.ArgumentParser) -> None:
+def _add_thresholds(parser: argparse.ArgumentParser,
+                    min_coverage_default: str = "60") -> None:
     group = parser.add_argument_group("thresholds")
     group.add_argument("--min-identity", type=float, default=None, metavar="PCT",
                        help="minimum %% identity for nucleotide hits (default: 80)")
     group.add_argument("--min-coverage", type=float, default=None, metavar="PCT",
-                       help="minimum %% of the reference covered (default: 60)")
+                       help="minimum %% of the reference covered "
+                            f"(default: {min_coverage_default})")
     group.add_argument("--protein-min-identity", type=float, default=None, metavar="PCT",
                        help="minimum %% identity for translated hits (default: 90)")
     group.add_argument("--protein-min-coverage", type=float, default=None, metavar="PCT",
                        help="coverage above which a translated hit is complete (default: 90)")
     group.add_argument("--min-contig-length", type=int, default=None, metavar="BP",
-                       help="ignore contigs shorter than this (default: 0)")
+                       help="skip contigs shorter than this in the sequence searches "
+                            "(genes, proteins, point mutations, MLST, lineage and "
+                            "cassette typing); assembly QC, the Mash species sketch and "
+                            "organism typing still read the whole file (default: 0)")
     group.add_argument("--report-overlaps", action="store_true", default=None,
                        help="report every overlapping hit instead of the best one per locus")
     reads = parser.add_argument_group("read and heteroresistance thresholds")
@@ -406,6 +412,12 @@ def _build_config(args, store_dir: Path) -> Config:
         raise HydraError(f"--threads must be at least 1 (got {args.threads})")
     if args.jobs is not None and args.jobs < 1:
         raise HydraError(f"--jobs must be at least 1 (got {args.jobs})")
+    if args.min_contig_length is not None and args.min_contig_length < 0:
+        raise HydraError(f"--min-contig-length must be at least 0 "
+                         f"(got {args.min_contig_length})")
+    if args.min_base_quality is not None and not 0 <= args.min_base_quality <= 93:
+        raise HydraError(f"--min-base-quality must be a Phred score from 0 to 93 "
+                         f"(got {args.min_base_quality})")
     config = Config(
         db_dir=store_dir,
         threads=args.threads if args.threads else cpu_count(),
@@ -494,8 +506,20 @@ def _organism_choices(store: DatabaseStore) -> list[str]:
 
 
 # ------------------------------------------------------------------- commands
+def _asked_for(args) -> dict:
+    """What the command line itself said, before a preset filled anything in."""
+    return {name: getattr(args, name, None)
+            for name in ("db", "protein", "typing", "organism_typing", "point_mutations")}
+
+
 def cmd_run(args) -> int:
+    asked = getattr(args, "asked", None) or _asked_for(args)
     _apply_preset(args)
+    # -d naming the protein database asks for the translated search, even when a
+    # preset has just switched it off ('fast', 'virulence'). --no-protein wins.
+    if args.protein is not True and asked["protein"] is None and asked["db"]:
+        if "protein" in resolve_names(asked["db"]):
+            args.protein = True
     store_dir = args.db_dir or default_db_dir()
     store = DatabaseStore(store_dir)
 
@@ -570,6 +594,15 @@ def cmd_run(args) -> int:
                 f"unknown --organism-module {', '.join(unknown)}.\n"
                 f"Known modules: {', '.join(known) or 'none'}")
 
+    organism_typing_requested = False
+    if asked["organism_typing"] or asked_modules:
+        if asked["organism_typing"] is False:
+            LOG.warning("organism typing was not run: --no-organism-typing switches it off")
+        elif asked["typing"] is False:
+            LOG.warning("organism typing was not run: --no-typing switches all typing off")
+        else:
+            organism_typing_requested = True
+
     options = RunOptions(
         databases=databases,
         mlst=True if args.mlst is None else args.mlst,
@@ -589,6 +622,8 @@ def cmd_run(args) -> int:
         min_contig_length=args.min_contig_length or 0,
         report_absent_sites=bool(args.report_absent_sites),
         min_base_quality=13 if args.min_base_quality is None else args.min_base_quality,
+        point_mutations_requested=asked["point_mutations"] is True,
+        organism_typing_requested=organism_typing_requested,
     )
     if args.scheme and options.mlst:
         typer_root = store.root / "mlst" / "pubmlst"
@@ -664,6 +699,7 @@ def cmd_screen(args) -> int:  # noqa: D401 - see below
     """
     args.preset = args.preset or "genes"
     args._default_preset = False
+    args.asked = _asked_for(args)
     _apply_preset(args)
     if args.db is None:
         args.db = ["ncbi"]
@@ -673,8 +709,11 @@ def cmd_screen(args) -> int:  # noqa: D401 - see below
                           ("reads_mlst", False), ("reads_variants", False)):
         if getattr(args, name) is None:
             setattr(args, name, default)
-    if args.protein is None:
-        args.protein = "protein" in resolve_names(args.db)
+    # -d naming the protein database asks for the translated search, which the
+    # 'genes' preset has switched off by now; --no-protein still wins.
+    if args.asked["protein"] is None and args.asked["db"]:
+        if "protein" in resolve_names(args.asked["db"]):
+            args.protein = True
     return cmd_run(args)
 
 
@@ -694,7 +733,7 @@ def cmd_db(args) -> int:
     action = args.db_action
 
     if action == "list":
-        return _print_databases(store)
+        return _print_databases(store, resolve_names(args.names) if args.names else None)
 
     if action == "info":
         for name in args.names or sorted(DATABASES):
@@ -786,7 +825,15 @@ def cmd_db(args) -> int:
                   f"Install them with:  hydra db import")
             return 1
         have_amrfinder = store.is_installed("protein")
-        for name, entry in sorted(store.installed().items()):
+        checked = sorted(store.installed().items())
+        if args.names:
+            wanted = resolve_names(args.names)
+            checked = [item for item in checked if item[0] in wanted]
+            for name in wanted:
+                if name not in store.installed():
+                    print(f"MISSING {name}: not installed")
+                    problems += 1
+        for name, entry in checked:
             path = store.root / entry.get("path", "")
             if not path.exists():
                 print(f"MISSING {name}: {path}")
@@ -820,7 +867,8 @@ def cmd_db(args) -> int:
             return 1
         if stale:
             return 1
-        print(f"\nall databases in {store.root} look healthy")
+        which = "the checked databases" if args.names else "all databases"
+        print(f"\n{which} in {store.root} look healthy")
         return 0
 
     raise HydraError(f"unknown db action '{action}'")
@@ -1041,8 +1089,16 @@ def _wrap_columns(values: list[str], width: int = 88) -> list[str]:
     return lines
 
 
-def _print_databases(store: DatabaseStore) -> int:
+def _print_databases(store: DatabaseStore, names: list[str] | None = None) -> int:
+    """Print the installed databases, or only those in *names*."""
     rows = store.summary_rows()
+    if names is not None:
+        absent = [n for n in names if n not in {r["name"] for r in rows}]
+        rows = [r for r in rows if r["name"] in names]
+        if absent:
+            print(f"not installed: {', '.join(absent)}")
+        if not rows:
+            return 1
     if not rows:
         print(f"No databases installed in {store.root}\n\nInstall them with:  hydra db import")
         return 1
@@ -1054,6 +1110,8 @@ def _print_databases(store: DatabaseStore) -> int:
     for row in rows:
         print("  ".join(str(row[k]).ljust(w) for k, w in
                         zip(("name", "kind", "sequences", "version", "size", "title"), widths)))
+    if names is not None:
+        return 1 if absent else 0
     not_installed = [n for n in DATABASES if n not in {r["name"] for r in rows}]
     if not_installed:
         print(f"\nnot installed: {', '.join(sorted(not_installed))}")
@@ -1077,8 +1135,34 @@ def cmd_presets(args) -> int:
 
 
 # ---------------------------------------------------------------------- parser
+class _Parser(argparse.ArgumentParser):
+    """An ArgumentParser that explains a value argparse read as an option.
+
+    -1 and -2 are the short forms of --r1 and --r2, so argparse treats every
+    token that looks like a negative number as an option, and reports only
+    "expected one argument" for ``--min-contig-length -1``. Subparsers are built
+    from this class too, because add_subparsers defaults to type(self).
+    """
+
+    def parse_known_args(self, args=None, namespace=None):
+        self._argv = list(sys.argv[1:] if args is None else args)
+        return super().parse_known_args(args, namespace)
+
+    def error(self, message: str) -> None:
+        match = re.fullmatch(r"argument ([^:]+): expected one argument", message)
+        if match:
+            option = match.group(1).split("/")[-1].strip()
+            argv = getattr(self, "_argv", [])
+            value = next((argv[i + 1] for i, token in enumerate(argv)
+                          if token == option and i + 1 < len(argv)), None)
+            if value and value.startswith("-"):
+                message += (f"\n{value} was read as another option. Join it to the "
+                            f"option with '=': {option}={value}")
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="hydra",
         description="Hydra - AMR, virulence, point mutations, heteroresistance, "
                     "MLST and lineage typing from assemblies or raw reads.",
@@ -1112,7 +1196,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_inputs(screen_parser)
     _add_databases(screen_parser)
     _add_analysis(screen_parser)
-    _add_thresholds(screen_parser)
+    _add_thresholds(screen_parser,
+                    "0 with screen's 'genes' preset, deliberately permissive; "
+                    "60 under another --preset")
     _add_outputs(screen_parser)
     _add_common(screen_parser)
     screen_parser.set_defaults(func=cmd_screen, _default_preset=False)
@@ -1134,6 +1220,10 @@ def build_parser() -> argparse.ArgumentParser:
         sub = db_sub.add_parser(action, help=help_text)
         sub.add_argument("names", nargs="*", metavar="NAME",
                          help="database names (default: all)")
+        # Every other command takes it, so a script that passes it everywhere
+        # must not die here on "unrecognized arguments".
+        sub.add_argument("--no-banner", action="store_true",
+                         help="do not print the Hydra banner")
         if action == "import":
             sub.add_argument("--source", action="append", default=[], metavar="DIR",
                              help="extra directory to search for database sources")
@@ -1184,7 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 1
     if args.command == "db" and not getattr(args, "db_action", None):
-        print("usage: hydra db {list,import,download,bundle,info,check,remove}\n\n"
+        print("usage: hydra db {list,import,download,update,bundle,info,check,remove}\n\n"
               "Start with:  hydra db import", file=sys.stderr)
         return 1
 

@@ -424,3 +424,13 @@ def test_a_download_cut_off_by_closing_the_window_is_not_a_database(tmp_path, ne
     with pytest.raises(KeyboardInterrupt):
         netfetch._organism_get("http://spa.example/r.fasta", dest)
     assert seen == []
+
+
+def test_a_malformed_url_gets_the_same_guidance_as_a_failed_download(tmp_path):
+    """`hydra db download --url notaurl` used to print a traceback: urlopen raises
+    ValueError for a URL it cannot parse, and only URLError was caught. The user
+    should get the same message and the same offline advice as any other failure."""
+    from hydra_amr.db.manager import download_bundle
+    from hydra_amr.utils import HydraError
+    with pytest.raises(HydraError, match="could not download notaurl"):
+        download_bundle("notaurl", tmp_path / "bundle.tar.gz")

@@ -101,12 +101,12 @@ plain words.
 | **AMR genes in other catalogues only (not counted)** | Genes that only other databases list. Most are the bacterium's own pumps and regulators, which every isolate of the species carries. They are **not** evidence of acquired resistance. |
 | **Point mutations / disruptions** | Resistance mutations and broken genes, each in one sentence with the resistance it is associated with. |
 | **AMR drug classes** | The drug classes with a counted gene or an established mutation behind them. |
-| **Scores** | Resistance score (0-3), ESBL, carbapenemase, colistin resistance and virulence score. |
+| **Scores** | Gram-negative resistance score (0-3). It counts only ESBL, carbapenemase and colistin resistance, so a Gram-positive such as *S. aureus* shows 0 here and that 0 says nothing about MRSA or vancomycin resistance: read the last-line markers above for those. Then ESBL, carbapenemase, colistin resistance and virulence score. |
 | **Organism typing** | The typing for this organism. The *Typing* sheet gives every call with its evidence. |
-| **Reserve alerts** | Shown first, in red, when the assembly carries a marker against a last-line antibiotic. See below. |
 | **Analyses NOT performed** | Shown first, highlighted, when a database was missing. |
+| **Last-line antibiotic markers** | Shown after that, titled *not a susceptibility result*: each marker against a last-line antibiotic (red for a gene, amber for a mutation to confirm), or *none found*. A drug the mutation data does not cover for this species is named under *Not fully assessed*, so silence is never read as clear. See below. |
 
-### Reserve alerts
+### Last-line antibiotic markers
 
 Two different things are worth shouting about, and the block tells them apart.
 
@@ -131,7 +131,7 @@ raises this line on its own intrinsic gene. Whether that gene confers carbapenem
 resistance depends on the insertion sequence upstream of it, which an assembly
 alone does not settle; the note on the cell says so.
 
-| What the cell says | What it rests on |
+| What the cell says (cumulative workbook) | What it rests on |
 | --- | --- |
 | **marker found: `<gene>`** | An acquired gene, counted with confidence. |
 | **marker found, to confirm: `<change>`** | A point mutation or a broken gene. Not every variant of these genes means non-susceptibility, so it needs confirming. |
@@ -156,7 +156,7 @@ For the same reason the fosfomycin line rests on the acquired `fosA` variants
 alone. The catalogue also curates target and transporter mutations for
 fosfomycin - `murA`, `ptsI`, `uhpT`, `glpT` - but `murA_G257D` is in every
 USA300 and `ptsI_V25I` in reference ST131, so a cell that fired on those would
-fire on ordinary isolates. They are still reported, on the **Mutations** sheet.
+fire on ordinary isolates. They are still reported, on the mutation sheets (**Mutations_matrix** in the cumulative workbook, **Point_mutations** in each genome's).
 
 A gene cut by the end of a contig raises nothing here either. The rest of the
 workbook treats such a call as "loss of function not assessed", and a red cell
@@ -257,8 +257,9 @@ give the reason. The other genomes are not affected.
 ### Upgrading to a new version
 
 Close the old version, then unzip the new one into its own folder. The databases an earlier version downloaded
-are reused. If they are not found, the first-launch download runs again, or you can
-import them from the old folder with **Import from folder…**.
+are not picked up automatically, so the first launch downloads them again unless you
+import them from the old folder with **Import from folder…**, pointing it at the old
+`HYDRA-Win` folder or its `db` folder.
 
 ## Settings
 

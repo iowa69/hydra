@@ -49,7 +49,7 @@ def test_the_matrix_shows_only_the_genes_the_summary_counts(tmp_path):
     assert "blaTEM-1" not in row and "ACRA" not in row
     assert row["merA"] == 100.0                       # stress genes keep their columns
     summary = {r["Assembly"]: r for r in _table(wb["Summary"])}["g2"]
-    assert row["AMR genes (n)"] == summary["AMR genes (n)"] == 2
+    assert row["AMR genes (distinct, n)"] == summary["AMR genes (distinct, n)"] == 2
 
 
 def test_a_gene_carries_amrfinderplus_name_whichever_database_was_primary(tmp_path):
@@ -107,7 +107,7 @@ def test_two_alleles_of_one_family_share_a_column_but_are_both_counted(tmp_path)
         result.hits.append(hit)
     row = _table(_cumulative(tmp_path, result, _result("h"))["AMR_matrix"], header_row=2)[0]
     assert row["blaCTX-M"] == 99.7
-    assert row["AMR genes (n)"] == excel.category_counts(result)[excel.AMR] == 3
+    assert row["AMR genes (distinct, n)"] == excel.category_counts(result)[excel.AMR] == 3
 
 
 def test_the_scores_rest_on_counted_genes_only():

@@ -63,8 +63,10 @@ COLUMNS = (  # id, heading, width (in average characters), anchor, stretch
     ("species", "Species", 21, "w", True),
     ("mlst", "MLST", 16, "w", False),
     ("typing", "Organism typing", 26, "w", True),
-    ("amr", "AMR genes", 13, "center", False),
-    ("mutations", "Mutations", 12, "center", False),
+    # Wide enough for "not screened", which these two cells say when no search
+    # stands behind their 0.
+    ("amr", "AMR genes", 14, "center", False),
+    ("mutations", "Mutations", 14, "center", False),
 )
 
 
@@ -304,6 +306,11 @@ def _impact(row: dict) -> str:
 class App:
     def __init__(self, root: tk.Tk, check_db: bool = True):
         self.root = root
+        if root.tk.call("tk", "windowingsystem") == "x11":
+            # Tk asks the desktop's input method for a context for each new window and
+            # waits for the answer without a time limit. ibus does not always answer:
+            # Settings then froze the program after a few openings.
+            root.tk.call("tk", "useinputmethods", False)
         self.events: queue.Queue = queue.Queue()
         self.files: list[Path] = []
         #: file -> (its real path, its size), looked up once, when it is added: on a
@@ -534,8 +541,9 @@ class App:
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
-        self.tree.tag_configure("renamed", background=C["warn_bg"])
+        # Of two tints on one row, ttk paints the one configured first.
         self.tree.tag_configure("alert", background=C["alert_bg"])
+        self.tree.tag_configure("renamed", background=C["warn_bg"])
         self.tree.tag_configure("queued", foreground=C["queued"])
         self.tree.tag_configure("running", foreground=C["accent"])
         self.tree.tag_configure("done", foreground=C["text"])
@@ -767,6 +775,8 @@ class App:
             if genome.renamed:
                 tags.append("renamed")
                 renamed.append(genome)
+            if state.get("alert"):
+                tags.append("alert")
             head = state.get("headline") or {}
             self.tree.insert("", "end", iid=iid, tags=tags, values=(
                 genome.name, shown_files[index], shown, state.get("status", "Ready"),
@@ -1089,7 +1099,7 @@ class App:
             if e.status == "running":
                 pct = int(100 * max(0.0, min(0.99, e.fraction)))
                 self._set_row(e.genome, status=f"Running {pct}%" if pct else "Running",
-                              tag="running")
+                              tag="running", alert=False)
             elif e.status == "done":
                 saved = not e.workbook_error
                 self._set_row(e.genome, status="Done" if saved else "Not saved",
@@ -1098,7 +1108,8 @@ class App:
                               alert=bool(core.reserve_text(e.result)),
                               workbook=e.workbook)
             elif e.status == "failed":
-                self._set_row(e.genome, status="Failed", tag="failed", error=e.error)
+                self._set_row(e.genome, status="Failed", tag="failed", error=e.error,
+                              alert=False)
         elif kind == "db_checked":
             rows, missing, error = event[1:]
             self._finish()
@@ -1165,6 +1176,7 @@ class App:
                 if state.get("tag") in ("queued", "running"):
                     state.update(status="Not run", tag="failed")
             self._refresh()
+            self.open_button.configure(state="normal")  # the log is there, and what was saved
             self.status.configure(text="Analysis failed: see the log")
             self._error(f"The analysis failed:\n\n{event[1]}")
 
@@ -1644,7 +1656,17 @@ class SettingsDialog:
         self._update()
 
     def use_preset(self, name: str) -> None:
-        """Another tool's database cut-offs, for every database."""
+        """Another tool's database cut-offs, for every database.
+
+        A cut-off the user typed is their own choice: the preset asks before it
+        replaces one, and a "No" leaves the typed values and the box as they were.
+        Another preset's cut-offs, and settings no preset has, are no reason to ask.
+        """
+        if self.matched == core.CUSTOM_PRESET and not messagebox.askyesno(
+                APP_NAME, f"Replace the cut-offs you typed by hand with those of {name}?",
+                parent=self.win):
+            self._update()
+            return
         identity, coverage = core.PRESETS[name]
         for key in self.vars:
             if "." in key:
@@ -1707,10 +1729,13 @@ class SettingsDialog:
                 bad = key in problems or (clash and key == "partial_coverage")
                 spin.configure(state="disabled" if automatic else "normal",
                                style="Invalid.TSpinbox" if bad else "TSpinbox")
-            own = any(pair != (None, None) for pair in shown.per_database.values())
-            self.preset.set(next((name for name, pair in core.PRESETS.items() if not own
-                                  and pair == (shown.min_identity, shown.min_coverage)),
-                                 core.CUSTOM_PRESET))
+            # A cut-off that cannot be used is still one the user typed.
+            own = (any(pair != (None, None) for pair in shown.per_database.values())
+                   or any(key in self.FIELDS or "." in key for key in problems))
+            self.matched = next((name for name, pair in core.PRESETS.items() if not own
+                                 and pair == (shown.min_identity, shown.min_coverage)),
+                                core.CUSTOM_PRESET)
+            self.preset.set(self.matched)
             self.error.configure(text=next(iter(problems.values()), clash))
             return not problems and not clash
         finally:
