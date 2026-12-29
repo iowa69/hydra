@@ -274,3 +274,15 @@ def test_every_gene_left_out_of_a_matrix_is_on_the_to_check_sheet(tmp_path):
     for sheet, gene in (("AMR_matrix", "merA"), ("Virulence_matrix", "iucA"),
                         ("Plasmids_matrix", "IncX3_1")):
         assert gene not in [c.value for c in wb[sheet][2]]           # still not counted
+
+
+# ---- B90: a name that starts with '=' is text ---------------------------------------
+def test_a_name_that_starts_with_an_equals_sign_is_no_formula(tmp_path):
+    result = _result("=1+2")
+    for hit in result.hits:
+        hit.sequence = "=contig_1"
+    for wb in (_genome(tmp_path, result), _cumulative(tmp_path, result, _result("g2"))):
+        assert not [(ws.title, cell.coordinate) for ws in wb for row in ws.iter_rows()
+                    for cell in row if cell.data_type == "f"]
+        assert _table(wb["All_hits"])[0]["Contig"] == "=contig_1"
+        assert "=1+2" in [c.value for row in wb["Summary"].iter_rows() for c in row]

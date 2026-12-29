@@ -160,6 +160,16 @@ def _clean(value):
     return value
 
 
+def _no_formulas(wb: Workbook) -> None:
+    """Keep text that starts with '=', such as a contig name, as text: openpyxl takes
+    it for a formula, and the workbooks hold none."""
+    for ws in wb:
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+
+
 # ---------------------------------------------------------------- hit tables
 HIT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("Contig", "sequence"),
@@ -1304,6 +1314,7 @@ def write_genome_workbook(result: SampleResult, path: Path, info: RunInfo | None
                     with_mutation_summary=True,
                     labels=confident_labels(result.hits, confidence.bar_of(result)))
     write_pivot(wb.create_sheet("Pivot"), result, databases)
+    _no_formulas(wb)
     wb.save(path)
     return path
 
@@ -1701,5 +1712,6 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
     write_hit_table(wb.create_sheet("All_hits"), long_rows,
                     leading=(("Assembly", None),), with_category=True,
                     with_mutation_summary=True, labels=labels)
+    _no_formulas(wb)
     wb.save(path)
     return path
