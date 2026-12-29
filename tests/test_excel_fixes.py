@@ -322,3 +322,15 @@ def test_the_pivots_verdicts_and_legend_fit(tmp_path):
     legend = {c.value: c for c in ws[3][3:] if c.value and "=" not in c.value}
     assert set(legend) == {band for _, _, band in excel.IDENTITY_BANDS} | {"mutation"}
     assert all(c.alignment.shrink_to_fit for c in legend.values())
+
+
+# ---- B101, B129: stress genes have a column of their own -----------------------------------
+def test_stress_genes_are_not_among_the_amr_genes(tmp_path):
+    result = _result("g1")
+    result.hits.append(_hit("g1", "protein", "merA", start=80000, end=81600, method="EXACTX",
+                            element_type="STRESS", drug_class="MERCURY"))
+    row = _table(_cumulative(tmp_path, result, _result("g2"))["Summary"])[0]
+    assert row["AMR genes (n)"] == 2 and row["AMR genes"] == "blaSHV-11, blaKPC-2"
+    assert row["Stress genes (biocide/metal/heat)"] == "merA"
+    assert row["Stress genes (biocide/metal/heat) (n)"] == 1
+    assert row["Point mutations / disruptions"].startswith("gyrA_S83I")

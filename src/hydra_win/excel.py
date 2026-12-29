@@ -1354,8 +1354,8 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
               + [_scheme_column(results, *key) for key in typing_schemes]
               + list(SCORE_LABELS.values())
               + [COUNT_LABELS[c] + " (n)" for c in COUNT_LABELS] + ["AMR drug classes (n)"]
-              + ["AMR genes", TO_CHECK_TITLE, OTHER_TITLE, "Point mutations / disruptions",
-                 "Virulence genes",
+              + ["AMR genes", TO_CHECK_TITLE, OTHER_TITLE, COUNT_LABELS[STRESS],
+                 "Point mutations / disruptions", "Virulence genes",
                  "Plasmid replicons", "Contigs", "Total length (bp)", "N50 (bp)", "GC (%)",
                  "Warnings"])
     rows = []
@@ -1371,9 +1371,10 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
                 t.call if t.lineage in ("-", "", None) else f"{t.call} ({t.lineage})"))
         row += [_yes_no(result.scores.get(key, "")) for key in SCORE_LABELS]
         row += [counts[c] for c in COUNT_LABELS] + [len(amr_classes(result))]
-        row += [", ".join(primary_genes(result, AMR) + primary_genes(result, STRESS)),
+        row += [", ".join(primary_genes(result, AMR)),
                 "; ".join(amr_to_check(result)),
                 ", ".join(other_catalogue_genes(result)),
+                ", ".join(primary_genes(result, STRESS)),
                 "; ".join(mutation_lines(result)),
                 ", ".join(primary_genes(result, VIRULENCE)),
                 ", ".join(primary_genes(result, PLASMID))]
