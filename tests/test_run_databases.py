@@ -8,7 +8,7 @@ import pytest
 
 from hydra_amr.db.manager import DatabaseStore
 from hydra_win import core, databases
-from test_database_import import add_typing, downloaded, shipped
+from test_database_import import add_typing, downloaded, shipped, write
 
 TYPING = [f"typing-{key}" for key in databases.ORGANISM_DOWNLOADS]
 
@@ -60,3 +60,56 @@ def test_only_the_typing_data_no_earlier_version_has_is_downloaded(pc):
     (databases.organism_root(old) / "saureus" / "spa" / "spatypes.txt").unlink()
     assert core.ensure_databases() == {"typing-saureus": "the connection timed out"}
     assert pc.asked == ["saureus"]
+
+
+# ---------------------------------------------------------- the clinical sketch
+@pytest.fixture
+def no_species(tmp_path, monkeypatch):
+    """A store with everything but the species database, and how to add that."""
+    packaged = write(tmp_path / "app" / "clinical_species.msh", "of this version")
+    monkeypatch.setattr(databases, "CLINICAL_SKETCH", packaged)
+    monkeypatch.setattr(databases, "CLINICAL_SOURCES", tmp_path / "app" / "none.tsv")
+    state = SimpleNamespace(store=DatabaseStore(tmp_path / "db"), old=tmp_path / "old")
+
+    def add_species(store):
+        write(store.root / "sketch" / "species" / "kleborate.msh")
+        store.record("species", kind="sketch", path="sketch/species", sketches=["kleborate.msh"])
+
+    state.add_species = add_species
+    state.sketch = state.store.root / "sketch" / "species" / packaged.name
+    monkeypatch.setattr(core.netfetch, "install", lambda: None)
+    monkeypatch.setattr(core.runtime, "prepare", lambda: SimpleNamespace(db_root=state.store.root))
+    monkeypatch.setattr(core.runtime, "legacy_db_roots", lambda: [state.old])
+    monkeypatch.setattr(databases, "missing",
+                        lambda store: [] if store.is_installed("species") else ["species"])
+    monkeypatch.setattr(databases, "organism_missing", lambda store: [])
+    return state
+
+
+def test_the_run_that_downloads_the_species_database_has_the_clinical_sketch(
+        no_species, monkeypatch):
+    def install(store, names, progress=None):
+        no_species.add_species(store)
+        return {}
+
+    monkeypatch.setattr(databases, "install", install)
+    assert core.ensure_databases() == {}
+    assert no_species.sketch.read_text() == "of this version"
+
+
+def test_a_species_database_taken_over_gets_the_clinical_sketch_of_this_version(no_species):
+    no_species.add_species(DatabaseStore(no_species.old))
+    write(no_species.old / "sketch" / "species" / no_species.sketch.name, "an older release")
+    assert core.ensure_databases(offline=True) == {}
+    assert no_species.sketch.read_text() == "of this version"
+
+
+def test_a_clinical_sketch_that_cannot_be_written_does_not_stop_the_run(
+        no_species, monkeypatch, caplog):
+    def refuse(_store):
+        raise OSError("access denied")
+
+    no_species.add_species(DatabaseStore(no_species.old))
+    monkeypatch.setattr(databases, "install_clinical_sketch", refuse)
+    assert core.ensure_databases() == {}
+    assert "could not install the clinical species sketch: access denied" in caplog.text
