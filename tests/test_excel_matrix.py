@@ -1,0 +1,92 @@
+"""The cumulative Summary as a matrix: one column per MLST locus and per gene,
+instead of cells holding comma-separated lists nobody can compare across rows.
+"""
+
+from __future__ import annotations
+
+import pytest
+from openpyxl import load_workbook
+
+from hydra_amr.records import MlstCall, SampleResult, SpeciesCall
+from hydra_win import excel
+from test_excel import _hit
+
+SAUREUS = {"arcC": "3", "aroE": "3", "glpF": "1", "gmk": "1",
+           "pta": "4", "tpi": "4", "yqiL": "3"}
+ECOLI = {"dinB": "9", "icdA": "1", "pabB": "15", "polB": "7",
+         "putP": "4", "trpA": "9", "trpB": "6", "uidA": "9"}
+
+
+def _called(sample, gene, *, start, database="ncbi", element_type="AMR", **kw):
+    """A call as a real run makes it: the nucleotide hit plus the AMRFinderPlus
+    protein call on the same locus, which is what lets an AMR gene be counted."""
+    first = _hit(sample, database, gene, start=start, end=start + 881,
+                 element_type=element_type, **kw)
+    if element_type != "AMR":
+        return [first]
+    return [first, _hit(sample, "protein", gene, start=start, end=start + 881,
+                        method="EXACTX", element_type=element_type, primary=False, **kw)]
+
+
+def _genome(sample, species, scheme, alleles, st, *, genes=(), virulence=(), organism=None):
+    out = SampleResult(sample=sample, inputs=[f"{sample}.fasta"])
+    out.species = SpeciesCall(name=species, genus=species.split()[0], confidence="strong",
+                              organism=organism)
+    out.mlst = MlstCall(scheme=scheme, sequence_type=st, alleles=dict(alleles),
+                        loci_found=len(alleles), loci_total=len(alleles))
+    start = 1000
+    for gene in genes:
+        out.hits += _called(sample, gene, start=start)
+        start += 3000
+    for gene in virulence:
+        out.hits += _called(sample, gene, start=start, database="vfdb",
+                            element_type="VIRULENCE", drug_class="")
+        start += 3000
+    return out
+
+
+def _usa300(**kw):
+    return _genome("USA300", "Staphylococcus aureus", "saureus", SAUREUS, "8",
+                   organism="Staphylococcus_aureus", **kw)
+
+
+def _ec958(**kw):
+    return _genome("EC958", "Escherichia coli", "ecoli", ECOLI, "43",
+                   organism="Escherichia", **kw)
+
+
+# ---------------------------------------------------------------- MLST loci
+def test_each_mlst_locus_gets_its_own_column():
+    titles, rows = excel.cumulative_summary_rows([_usa300()])
+    assert "MLST profile" not in titles
+    assert "arcC" in titles and "yqiL" in titles
+    assert rows[0][titles.index("arcC")] == "3"
+
+
+def test_the_allele_is_written_as_the_call_made_it():
+    """`~5` means the nearest allele, `5?` an uncertain one. Neither is the number 5."""
+    genome = _usa300()
+    genome.mlst.alleles["arcC"] = "~3"
+    titles, rows = excel.cumulative_summary_rows([genome])
+    assert rows[0][titles.index("arcC")] == "~3"
+
+
+def test_two_schemes_namespace_their_loci():
+    """mdh is a locus of both the klebsiella and the E. coli Achtman schemes, with
+    unrelated numbering, so a shared column would be nonsense."""
+    titles, rows = excel.cumulative_summary_rows([_usa300(), _ec958()])
+    assert "saureus: arcC" in titles and "ecoli: dinB" in titles
+    assert rows[0][titles.index("ecoli: dinB")] == ""
+    assert rows[1][titles.index("ecoli: dinB")] == "9"
+
+
+def test_a_genome_with_no_mlst_call_leaves_its_loci_blank():
+    untyped = _genome("X", "Proteus mirabilis", "-", {}, "-")
+    titles, rows = excel.cumulative_summary_rows([_usa300(), untyped])
+    assert rows[1][titles.index("arcC")] == ""
+
+
+def test_the_loci_of_one_scheme_keep_their_order():
+    titles, _ = excel.cumulative_summary_rows([_usa300()])
+    places = [titles.index(locus) for locus in SAUREUS]
+    assert places == sorted(places)

@@ -1374,6 +1374,29 @@ MATRICES = (
 )
 
 
+def mlst_locus_columns(results: Sequence[SampleResult]) -> list[tuple[str, str]]:
+    """``(scheme, locus)`` for every MLST locus called in the run.
+
+    One scheme in the run leaves the locus names bare; two or more namespace them
+    by scheme, because ``mdh`` is a locus of the klebsiella scheme and of the
+    E. coli Achtman scheme with unrelated allele numbering, and one shared column
+    would put two different things under one heading.
+    """
+    schemes: "OrderedDict[str, list[str]]" = OrderedDict()
+    for result in results:
+        scheme = result.mlst.scheme
+        if not scheme or scheme == "-" or not result.mlst.alleles:
+            continue
+        loci = schemes.setdefault(scheme, [])
+        loci += [locus for locus in result.mlst.alleles if locus not in loci]
+    return [(scheme, locus) for scheme in sorted(schemes)
+            for locus in sorted(schemes[scheme])]
+
+
+def mlst_locus_title(scheme: str, locus: str, schemes: int) -> str:
+    return locus if schemes < 2 else f"{scheme}: {locus}"
+
+
 def cumulative_summary_rows(results: Sequence[SampleResult],
                             missing: dict | None = None) -> tuple[list[str], list[list]]:
     typing_schemes: list[tuple[str, str]] = []
@@ -1381,8 +1404,11 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
         for typing in result.typing:
             if (typing.organism, typing.scheme) not in typing_schemes:
                 typing_schemes.append((typing.organism, typing.scheme))
-    titles = (["Assembly", "Species", "Species confidence", "MLST scheme", "ST",
-               "MLST profile", "Organism typing (headline)"]
+    loci = mlst_locus_columns(results)
+    schemes_in_run = len({scheme for scheme, _ in loci})
+    titles = (["Assembly", "Species", "Species confidence", "MLST scheme", "ST"]
+              + [mlst_locus_title(scheme, locus, schemes_in_run) for scheme, locus in loci]
+              + ["Organism typing (headline)"]
               + [_scheme_column(results, *key) for key in typing_schemes]
               + list(SCORE_LABELS.values())
               + [COUNT_LABELS[c] + " (n)" for c in COUNT_LABELS] + ["AMR drug classes (n)"]
@@ -1396,8 +1422,10 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
         not_run = _modules_not_run(result)
         counts = category_counts(result)
         row = [result.sample, result.species.name, result.species.confidence,
-               result.mlst.scheme, mlst_text(result, missing), result.mlst.profile,
-               typing_headline(result) or organism_typing_absence(result)]
+               result.mlst.scheme, mlst_text(result, missing)]
+        row += [result.mlst.alleles.get(locus, "") if result.mlst.scheme == scheme else ""
+                for scheme, locus in loci]
+        row += [typing_headline(result) or organism_typing_absence(result)]
         for key in typing_schemes:
             t = typing.get(key)
             row.append(("not determined" if key[0] in not_run else "") if t is None else (
