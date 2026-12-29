@@ -749,16 +749,18 @@ def headline(result: SampleResult, missing: dict | None = None) -> dict:
 def organism_typing_absence(result: SampleResult) -> str:
     """Why there is no organism-specific call, in the width of a table cell.
 
-    Three different things, and a reader must not have to guess which: no
+    Four different things, and a reader must not have to guess which: no
     module covers this species, or one does and its data is not installed, or
-    one ran and determined nothing.
+    it failed, or it ran and determined nothing.
     """
     chosen = organisms.select(result.species, result.mlst)
     if not chosen:
         return "no module for this species"
     for warning in result.warnings:
-        if "typing skipped" in warning or "typing failed" in warning:
+        if "typing skipped" in warning:
             return "data not installed"
+        if "typing failed" in warning:
+            return "typing failed (see Warnings)"
     return "not determined"
 
 
@@ -903,7 +905,9 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
                   colour=MISSING_FILL if is_undetermined(typing.call) else None)
     if not result.typing:
         row = _kv(ws, row, "Lineage / serotype typing",
-                  "no scheme applies to this species")
+                  organism_typing_absence(result)
+                  if organisms.select(result.species, result.mlst)
+                  else "no scheme applies to this species")
 
     row += 1
     row = _section(ws, row, "Assembly QC")
@@ -1318,7 +1322,7 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
         counts = category_counts(result)
         row = [result.sample, result.species.name, result.species.confidence,
                result.mlst.scheme, mlst_text(result, missing), result.mlst.profile,
-               typing_headline(result) or "no organism module applies"]
+               typing_headline(result) or organism_typing_absence(result)]
         for key in typing_schemes:
             t = typing.get(key)
             row.append("" if t is None else (
@@ -1394,14 +1398,20 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
         ws.cell(row=row, column=1, value=result.sample).border = CELL_BORDER
         ws.cell(row=row, column=2, value=result.species.name).border = CELL_BORDER
         ws.cell(row=row, column=3, value=result.mlst.sequence_type).border = CELL_BORDER
-        ws.cell(row=row, column=4,
-                value=typing_headline(result) or "-").border = CELL_BORDER
+        ws.cell(row=row, column=4, value=typing_headline(result)
+                or organism_typing_absence(result)).border = CELL_BORDER
+        # Its module applies but was skipped or failed: blank would read as a negative.
+        not_run = ({entry.title for entry in organisms.select(result.species, result.mlst)}
+                   - {typing.organism for typing in result.typing})
         for index, key in enumerate(columns):
             typing = cells.get(result.sample, {}).get(key)
             cell = ws.cell(row=row, column=first + index,
                            value="" if typing is None else _clean(typing.call))
             cell.border = CELL_BORDER
             if typing is None:
+                if key[0] in not_run:
+                    cell.value = "not determined"
+                    cell.fill = _fill(MISSING_FILL)
                 continue
             if is_undetermined(typing.call):
                 cell.fill = _fill(MISSING_FILL)

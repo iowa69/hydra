@@ -135,3 +135,38 @@ def test_a_group_c_or_g_emm_type_does_not_name_the_column_of_the_others():
     titles, _ = excel.cumulative_summary_rows(results)
     [title] = [t for t in titles if t.startswith(pyogenes)]
     assert "group C/G" not in title and "emm" in title
+
+
+# ---- B97, B123, B130: why a genome has no organism typing ----------------------
+def _untyped(name, warning, species="Staphylococcus aureus"):
+    result = _typed(name, species, "")
+    result.warnings = [warning] if warning else []
+    return result
+
+
+SKIPPED = "Staphylococcus aureus typing skipped: its database is not installed."
+FAILED = "Staphylococcus aureus typing failed: blastn exited with status 3"
+
+
+@pytest.mark.parametrize("warning, species, reason", [
+    (SKIPPED, "Staphylococcus aureus", "data not installed"),
+    (FAILED, "Staphylococcus aureus", "typing failed (see Warnings)"),
+    ("", "Klebsiella pneumoniae", "no module for this species")])
+def test_every_sheet_gives_the_same_reason_for_missing_typing(tmp_path, warning, species, reason):
+    typed = _typed("SA1", "Staphylococcus aureus", "saureus", spa="t008")
+    untyped = _untyped("X2", warning, species)
+    assert excel.headline(untyped)["typing"] == reason
+    summary = _summary(_genome(tmp_path, untyped))
+    assert summary["Organism typing"] == reason
+    assert summary["Lineage / serotype typing"] == (reason if warning else
+                                                    "no scheme applies to this species")
+    wb = _cumulative(tmp_path, typed, untyped)
+    assert _table(wb["Summary"])[1]["Organism typing (headline)"] == reason
+    ws = wb["Typing_matrix"]
+    assert ws["D4"].value == reason
+    spa = ws["E4"]
+    if warning:                             # a module applies: its cells are not left blank
+        assert spa.value == "not determined"
+        assert spa.fill.fgColor.rgb.endswith(excel.MISSING_FILL)
+    else:
+        assert not spa.value and spa.fill.fill_type is None
