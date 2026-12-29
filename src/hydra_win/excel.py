@@ -1205,6 +1205,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             "of the gene to be counted, or of all calls if none does.", "HYDRA-Win")
 
     row = header_row
+    wide: set[int] = set()  # columns holding a text that must not be shrunk
     for locus in loci:
         row += 1
         p = locus.shown
@@ -1229,7 +1230,12 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             if cat == MUTATION:
                 # A mutation row states the change, not the gene's identity.
                 cell.value = _clean(change_text(call))
-                cell.alignment = Alignment(horizontal="center", shrink_to_fit=True)
+                # A caveat ("cut by contig end - not assessed") has to be readable.
+                long = len(str(cell.value)) > 14
+                cell.alignment = Alignment(horizontal="center", wrap_text=long,
+                                           shrink_to_fit=not long)
+                if long:
+                    wide.add(first_db + offset)
                 cell.fill = _fill(type_colour(call))
                 cell.comment = Comment(_clean(mutation_summary(call)), "HYDRA-Win")
             else:
@@ -1268,7 +1274,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
     ws.column_dimensions["B"].width = 28
     ws.column_dimensions["C"].width = 26
     for c in range(first_db, first_db + len(db_columns)):
-        ws.column_dimensions[get_column_letter(c)].width = 7
+        ws.column_dimensions[get_column_letter(c)].width = 17 if c in wide else 7
     tail_col = first_db + len(db_columns)
     for offset, width in enumerate((10, 10, 10, 40)):
         ws.column_dimensions[get_column_letter(tail_col + offset)].width = width

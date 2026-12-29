@@ -286,3 +286,16 @@ def test_a_name_that_starts_with_an_equals_sign_is_no_formula(tmp_path):
                     for cell in row if cell.data_type == "f"]
         assert _table(wb["All_hits"])[0]["Contig"] == "=contig_1"
         assert "=1+2" in [c.value for row in wb["Summary"].iter_rows() for c in row]
+
+
+# ---- B88: the caveat in a Pivot cell can be read --------------------------------------
+def test_a_pivot_caveat_is_not_shrunk(tmp_path):
+    hits = [_mutation("g", "gyrA", "S83I", "quinolone resistance")]
+    ws = _genome(tmp_path, _mutated("g", *hits))["Pivot"]
+    assert ws["E6"].value == "S83I" and ws["E6"].alignment.shrink_to_fit
+    assert ws.column_dimensions["E"].width == 7
+    hits.append(_mutation("g", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end", start=100))
+    ws = _genome(tmp_path, _mutated("g", *hits))["Pivot"]
+    [cell] = [c for c in ws["E"] if c.value == "cut by contig end - not assessed"]
+    assert cell.alignment.wrap_text and not cell.alignment.shrink_to_fit
+    assert ws.column_dimensions["E"].width >= 17
