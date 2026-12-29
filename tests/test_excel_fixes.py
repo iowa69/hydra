@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import zipfile
+
 import pytest
 from openpyxl import load_workbook
 
@@ -299,3 +301,14 @@ def test_a_pivot_caveat_is_not_shrunk(tmp_path):
     [cell] = [c for c in ws["E"] if c.value == "cut by contig end - not assessed"]
     assert cell.alignment.wrap_text and not cell.alignment.shrink_to_fit
     assert ws.column_dimensions["E"].width >= 17
+
+
+# ---- B92: a note's box holds its text ----------------------------------------------------
+def test_the_box_of_a_note_is_as_large_as_its_text(tmp_path):
+    result = _mutated("g", _mutation("g", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end"))
+    path = excel.write_genome_workbook(result, tmp_path / "g.xlsx", databases=("protein",))
+    with zipfile.ZipFile(path) as book:
+        boxes = "".join(book.read(name).decode() for name in book.namelist() if "vml" in name)
+    assert "width:320px" in boxes and "height:79px" not in boxes
+    short, long = excel._note("ncbi: blaKPC-2"), excel._note("word " * 60 + "\nend")
+    assert short.height < 79 < 16 * 7 < long.height

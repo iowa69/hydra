@@ -160,6 +160,12 @@ def _clean(value):
     return value
 
 
+def _note(text: str) -> Comment:
+    """A cell note in a box as large as its text: Excel hides what does not fit."""
+    lines = sum(len(textwrap.wrap(line, 48)) or 1 for line in text.split("\n"))
+    return Comment(text, "HYDRA-Win", width=320, height=20 + 16 * lines)
+
+
 def _no_formulas(wb: Workbook) -> None:
     """Keep text that starts with '=', such as a contig name, as text: openpyxl takes
     it for a formula, and the workbooks hold none."""
@@ -444,11 +450,11 @@ def write_hit_table(ws: Worksheet, hits: Sequence[Hit], *, leading: Sequence[tup
                 horizontal="center", vertical="center", wrap_text=True)
         ws.row_dimensions[1].height = 64
         inferred = titles.index("Reference codon (INFERRED by parsimony, no reference CDS)") + 1
-        ws.cell(row=1, column=inferred).comment = Comment(
+        ws.cell(row=1, column=inferred).comment = _note(
             "AMRFinderPlus ships reference proteins, not coding sequences, for the "
             "point-mutation genes, so the reference codon cannot be read from a reference. "
             "This is the codon for the reference amino acid that differs least from the "
-            "codon read in the isolate: an inference, not an observation.", "HYDRA-Win")
+            "codon read in the isolate: an inference, not an observation.")
     if with_mutation_summary:
         col = titles.index("Mutation: what changed") + 1
         ws.column_dimensions[get_column_letter(col)].width = 60
@@ -1200,9 +1206,9 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             horizontal="center", vertical="bottom", text_rotation=90)
     ws.row_dimensions[header_row].height = 80
     for c in (len(titles) - 3, len(titles) - 2):
-        ws.cell(row=header_row, column=c).comment = Comment(
+        ws.cell(row=header_row, column=c).comment = _note(
             "Identity and coverage of one call: the most identical of those that cover enough "
-            "of the gene to be counted, or of all calls if none does.", "HYDRA-Win")
+            "of the gene to be counted, or of all calls if none does.")
 
     row = header_row
     wide: set[int] = set()  # columns holding a text that must not be shrunk
@@ -1237,7 +1243,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
                 if long:
                     wide.add(first_db + offset)
                 cell.fill = _fill(type_colour(call))
-                cell.comment = Comment(_clean(mutation_summary(call)), "HYDRA-Win")
+                cell.comment = _note(_clean(mutation_summary(call)))
             else:
                 cell.value = round(call.identity_pct, 1)
                 cell.number_format = "0.0"
@@ -1247,7 +1253,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             if font is not None:
                 cell.font = font
             if cat != MUTATION and call.gene != p.gene:
-                cell.comment = Comment(f"{name}: {call.gene}", "HYDRA-Win")
+                cell.comment = _note(f"{name}: {call.gene}")
         tail_col = first_db + len(db_columns)
         best = max(locus.calls, key=lambda h: (h.coverage_pct >= bar.coverage,
                                                h.identity_pct))
@@ -1452,7 +1458,7 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
             elif is_not_assessed(typing.call):
                 cell.font = NOT_CONFIRMED_FONT
             if typing.note:
-                cell.comment = Comment(typing.note[:2000], "HYDRA-Win")
+                cell.comment = _note(typing.note[:2000])
     if not columns:
         ws.cell(row=row + 2, column=1,
                 value="No typing scheme applied to any assembly in this run.")
@@ -1643,8 +1649,7 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
                               else next(iter(colours)))
             if all(type_colour(h) == CONTIG_END_COLOUR for h in hits):
                 cell.font = Font(italic=True, color="595959")
-            cell.comment = Comment(_clean("\n".join(mutation_summary(h) for h in hits)),
-                                   "HYDRA-Win")
+            cell.comment = _note(_clean("\n".join(mutation_summary(h) for h in hits)))
     last_col = max(len(lead), len(lead) + len(columns))
     ws.freeze_panes = ws.cell(row=4, column=first)
     ws.auto_filter.ref = f"A3:{get_column_letter(last_col)}{3 + len(results)}"
