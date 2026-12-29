@@ -1556,7 +1556,7 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
 def mutation_matrix_data(results: Sequence[SampleResult]):
     """(columns, cells): one column per gene; cells[sample][gene] = that gene's calls."""
     cells: dict[str, dict[str, list[Hit]]] = {}
-    classes: dict[str, str] = {}
+    said: dict[str, dict[str, bool]] = {}  # gene -> resistance -> whether a call established it
     for result in results:
         per = cells.setdefault(result.sample, {})
         for hit in sort_hits(result.hits):
@@ -1566,8 +1566,12 @@ def mutation_matrix_data(results: Sequence[SampleResult]):
             detail = mutation_detail(hit)
             resistance = (detail.resistance if detail is not None and detail.resistance
                           else (hit.drug_class or "").lower())
-            classes.setdefault(gene, resistance)
+            texts = said.setdefault(gene, {})
+            texts[resistance] = texts.get(resistance, False) or not is_contig_end(hit)
             per.setdefault(gene, []).append(hit)
+    # "Loss of function not established" heads a gene only if that is all there is.
+    classes = {gene: "\n".join(sorted(text for text, established in texts.items() if text and (
+        established or not any(texts.values())))) for gene, texts in said.items()}
     columns = sorted(classes.items(), key=lambda kv: ((kv[1] or "~").upper(), kv[0].upper()))
     return [(resistance, gene) for gene, resistance in columns], cells
 
@@ -1598,7 +1602,8 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
         cell.font = Font(bold=True, color="1F4E78")
         cell.fill = SECTION_FILL
     _write_header(ws, 3, lead + [gene for _r, gene in columns])
-    ws.row_dimensions[2].height = 60
+    ws.row_dimensions[2].height = min(409, max(
+        60, 15 * max((_lines(resistance, 16) for resistance, _gene in columns), default=0)))
     for r, result in enumerate(results, start=4):
         per = cells.get(result.sample, {})
         n = sum(len(v) for v in per.values())

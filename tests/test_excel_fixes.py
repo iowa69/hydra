@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 from openpyxl import load_workbook
 
-from hydra_amr.records import SampleResult, SpeciesCall, TypingResult
+from hydra_amr.records import (CONTIG_END_RESOLUTION, MutationDetail, SampleResult, SpeciesCall,
+                               TypingResult)
 from hydra_amr.typing.organisms import registry as organisms
 from hydra_win import calls, core, excel
 from test_excel import _hit, _result, _table
@@ -217,3 +218,40 @@ def test_the_pivots_identity_and_coverage_come_from_the_same_call(tmp_path):
     assert (row["Best identity (%)"], row["Coverage (%)"]) == (99.35, 90.5)
     for cell in ws[5]:
         assert bool(cell.comment) == (cell.value in ("Best identity (%)", "Coverage (%)"))
+
+
+# ---- B96: the resistance above a gene in Mutations_matrix --------------------------
+def _mutation(name, gene, change, resistance, *, call_type="substitution", start=9000):
+    cut = call_type == "contig_end"
+    return _hit(name, "protein", gene, start=start, end=start + 140, method="POINTX",
+                resolution=CONTIG_END_RESOLUTION if cut else "POINT", drug_class="",
+                mutation=MutationDetail(
+                    symbol=f"{gene} (contig end)" if cut else f"{gene}_{change}",
+                    call_type=call_type, type_label=call_type, protein_change=change,
+                    resistance=resistance))
+
+
+NOT_ESTABLISHED = "loss of function not established: the gene is cut by a contig end"
+
+
+def _mutated(name, *hits):
+    result = _result(name)
+    result.hits = list(hits)
+    return result
+
+
+def test_the_header_of_a_gene_covers_every_genomes_calls(tmp_path):
+    wb = _cumulative(
+        tmp_path,
+        _mutated("A", _mutation("A", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end"),
+                 _mutation("A", "nfxB", "A38G", "quinolone resistance"),
+                 _mutation("A", "ompK35", "", NOT_ESTABLISHED, call_type="contig_end")),
+        _mutated("B", _mutation("B", "mgrB", "Q30*", "colistin resistance; loss of function",
+                                call_type="disruption_stop"),
+                 _mutation("B", "nfxB", "R42H", "colistin resistance")))
+    ws = wb["Mutations_matrix"]
+    above = {ws.cell(row=3, column=c).value: ws.cell(row=2, column=c).value for c in (5, 6, 7)}
+    assert above == {"mgrB": "colistin resistance; loss of function",
+                     "nfxB": "colistin resistance\nquinolone resistance",
+                     "ompK35": NOT_ESTABLISHED}
+    assert ws.row_dimensions[2].height >= 15 * excel._lines(NOT_ESTABLISHED, 17)
