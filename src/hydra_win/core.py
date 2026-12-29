@@ -93,6 +93,8 @@ class Intake:
     #: Named like a sequence file, or named explicitly, but the system will not
     #: say what it is: no permission, or a link Windows cannot follow.
     unreadable: list[Path] = field(default_factory=list)
+    #: Named pipes and devices. Never opened: that can wait for ever.
+    special: list[Path] = field(default_factory=list)
 
     def rejection_message(self) -> str:
         """One sentence (or two) about what was not added, or ''."""
@@ -120,6 +122,14 @@ class Intake:
                          f"({', '.join(p.name for p in self.unreadable[:3])}"
                          f"{', ...' if n > 3 else ''}). Check that you can open {them}, "
                          f"then add {them} again.")
+        n = len(self.special)
+        if n:
+            what = ("they are pipes or devices, not files. Save their output to files and add "
+                    "those" if n != 1 else
+                    "it is a pipe or a device, not a file. Save its output to a file and add that")
+            parts.append(f"{n} input{'s were' if n != 1 else ' was'} not added "
+                         f"({', '.join(p.name for p in self.special[:3])}"
+                         f"{', ...' if n > 3 else ''}): {what}.")
         return " ".join(parts)
 
 
@@ -168,6 +178,8 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
                 try:
                     if child.is_file():
                         add(bucket, child)
+                    elif os.path.exists(child):
+                        add(intake.special if bucket is intake.assemblies else bucket, child)
                 except OSError:  # one bad entry must not lose the rest of the folder
                     intake.unreadable.append(child)
         elif is_file:
@@ -177,6 +189,8 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
                 add(intake.fastq, path)
             else:
                 add(intake.other, path)
+        elif os.path.exists(path):
+            add(intake.fastq if is_fastq_name(path) else intake.special, path)
         else:
             intake.missing.append(path)
     return intake
@@ -196,6 +210,9 @@ def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
         LOG.warning("skipping %s: not a FASTA assembly (.fasta/.fa/.fna/.fas[.gz])", path.name)
     for path in intake.unreadable:
         LOG.warning("not analysing %s: it cannot be read", path)
+    for path in intake.special:
+        LOG.warning("skipping %s: it is a pipe or a device, not a file. Save its output to a file "
+                    "and analyse that", path)
     return intake.assemblies
 
 
