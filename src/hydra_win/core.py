@@ -684,13 +684,31 @@ class Settings:
                 flags += [flag, f"{value:g}"]
         return flags
 
+    def moved(self, dbs: Sequence[str]) -> list[tuple[str, str, float, str]]:
+        """(database, kind, cut-off, source) where one of *dbs* keeps neither the value
+        for every database nor its Automatic default."""
+        out = []
+        for name in dbs:
+            if name not in NUCLEOTIDE:
+                continue
+            for kind in ("identity", "coverage"):
+                value, source = self.cutoff(name, kind)
+                if source in ("own", "counted"):
+                    out.append((name, kind, value, source))
+        return out
+
     def describe(self, dbs: Sequence[str] = databases.SCREEN) -> dict[str, str]:
         """Rows for the workbooks' Summary sheets: what was actually used."""
+        moved = self.moved(dbs)
+
         def threshold(value, kind):
+            but = ", ".join(f"{_short(name)} {own:g}%" for name, k, own, _ in moved if k == kind)
             if value is None:
-                return f"Automatic: {automatic_text(kind, dbs)}"
-            return (f"{value:g}% (set by user; applies to every nucleotide database, "
-                    f"replacing the database defaults)")
+                usual = [name for name in dbs if self.cutoff(name, kind)[1] == "automatic"]
+                return (f"Automatic: {automatic_text(kind, usual)}"
+                        + (f", except {but}" if but else ""))
+            return (f"{value:g}% (set by user; applies to every nucleotide database"
+                    + (f" except {but}" if but else "") + ", replacing the database defaults)")
 
         def one(name, automatic):
             value = getattr(self, name)
@@ -728,17 +746,11 @@ class Settings:
                     for n in ("mutation_identity", "mutation_coverage")),
                 "Shortest contig searched": ("Automatic: every contig" if self.min_contig is None
                                              else f"{self.min_contig} bp (set by user)")}
-        moved = []
-        for name in dbs:
-            if name not in NUCLEOTIDE:
-                continue
-            for kind in ("identity", "coverage"):
-                value, source = self.cutoff(name, kind)
-                if source in ("own", "counted"):
-                    why = "set by user" if source == "own" else "follows the counted-gene rule"
-                    moved.append(f"{_short(name)} {kind} {value:g}% ({why})")
         if moved:
-            rows["Cut-offs of single databases"] = "; ".join(moved)
+            why = {"own": "set by user", "counted": "follows the counted-gene rule"}
+            rows["Cut-offs of single databases"] = "; ".join(
+                f"{_short(name)} {kind} {value:g}% ({why[source]})"
+                for name, kind, value, source in moved)
         rows["Threads"] = threads
         rows["Equivalent upstream flags"] = flags
         return rows
@@ -915,16 +927,23 @@ def _run_info(store: DatabaseStore, used: Sequence[str], missing: Sequence[str],
                         for name in list(used) + [n for n in ("pubmlst", "lineage", "species", "sccmec")
                                                   if store.is_installed(n)])
     t = config.thresholds
+    moved = settings.moved(used)
     if settings.min_identity is None and settings.min_coverage is None:
         nucleotide = (f"nucleotide >= {t.min_identity:g}% identity / {t.min_coverage:g}% "
                       "coverage (per-database defaults apply)")
     else:
-        identity = (automatic_text("identity", used) if settings.min_identity is None
-                    else f"{t.min_identity:g}% (set by user)")
-        coverage = (automatic_text("coverage", used) if settings.min_coverage is None
-                    else f"{t.min_coverage:g}% (set by user)")
-        nucleotide = (f"nucleotide >= {identity} identity / {coverage} coverage; a value set "
-                      "by the user applies to every nucleotide database")
+        usual = {kind: [name for name in used if settings.cutoff(name, kind)[1] == "automatic"]
+                 for kind in ("identity", "coverage")}
+        identity = (automatic_text("identity", usual["identity"])
+                    if settings.min_identity is None else f"{t.min_identity:g}% (set by user)")
+        coverage = (automatic_text("coverage", usual["coverage"])
+                    if settings.min_coverage is None else f"{t.min_coverage:g}% (set by user)")
+        nucleotide = f"nucleotide >= {identity} identity / {coverage} coverage"
+        if not moved:
+            nucleotide += "; a value set by the user applies to every nucleotide database"
+    if moved:
+        nucleotide += ", except " + ", ".join(f"{_short(name)} {kind} {value:g}%"
+                                              for name, kind, value, _ in moved)
     thresholds = (f"{nucleotide}; protein: NCBI's curated identity cut-off for each gene "
                   f"family ({t.protein_min_identity:g}% where it sets none) / "
                   f"{t.protein_min_coverage:g}% coverage"
