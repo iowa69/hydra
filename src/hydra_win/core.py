@@ -93,6 +93,8 @@ class Intake:
     #: Named like a sequence file, or named explicitly, but the system will not
     #: say what it is: no permission, or a link Windows cannot follow.
     unreadable: list[Path] = field(default_factory=list)
+    #: Named pipes and devices. Never opened: that can wait for ever.
+    special: list[Path] = field(default_factory=list)
 
     def rejection_message(self) -> str:
         """One sentence (or two) about what was not added, or ''."""
@@ -120,6 +122,14 @@ class Intake:
                          f"({', '.join(p.name for p in self.unreadable[:3])}"
                          f"{', ...' if n > 3 else ''}). Check that you can open {them}, "
                          f"then add {them} again.")
+        n = len(self.special)
+        if n:
+            what = ("they are pipes or devices, not files. Save their output to files and add "
+                    "those" if n != 1 else
+                    "it is a pipe or a device, not a file. Save its output to a file and add that")
+            parts.append(f"{n} input{'s were' if n != 1 else ' was'} not added "
+                         f"({', '.join(p.name for p in self.special[:3])}"
+                         f"{', ...' if n > 3 else ''}): {what}.")
         return " ".join(parts)
 
 
@@ -168,6 +178,8 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
                 try:
                     if child.is_file():
                         add(bucket, child)
+                    elif os.path.exists(child):
+                        add(intake.special if bucket is intake.assemblies else bucket, child)
                 except OSError:  # one bad entry must not lose the rest of the folder
                     intake.unreadable.append(child)
         elif is_file:
@@ -177,6 +189,8 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
                 add(intake.fastq, path)
             else:
                 add(intake.other, path)
+        elif os.path.exists(path):
+            add(intake.fastq if is_fastq_name(path) else intake.special, path)
         else:
             intake.missing.append(path)
     return intake
@@ -196,6 +210,9 @@ def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
         LOG.warning("skipping %s: not a FASTA assembly (.fasta/.fa/.fna/.fas[.gz])", path.name)
     for path in intake.unreadable:
         LOG.warning("not analysing %s: it cannot be read", path)
+    for path in intake.special:
+        LOG.warning("skipping %s: it is a pipe or a device, not a file. Save its output to a file "
+                    "and analyse that", path)
     return intake.assemblies
 
 
@@ -361,7 +378,10 @@ MAX_THREADS = 256
 
 
 def parse_percent(text, label: str) -> float | None:
-    """'' / 'Automatic' -> None, otherwise a number from 0 to 100 (upstream's range)."""
+    """'' / 'Automatic' -> None, otherwise a number from 0 to 100 (upstream's range).
+
+    Above 0, up to and including 1, it is taken for a fraction (1 is 100%) and refused.
+    """
     if text is None:
         return None
     if isinstance(text, (int, float)):
@@ -377,9 +397,11 @@ def parse_percent(text, label: str) -> float | None:
                                 f"(got {str(text).strip()!r})") from None
     if math.isnan(value) or not 0.0 <= value <= 100.0:
         raise SettingsError(f"{label} must be between 0 and 100% (got {value:g})")
-    if 0.0 < value < 1.0:
+    if 0.0 < value <= 1.0:
+        percent = f"{100 * value:g}"
         raise SettingsError(f"{label} is a percentage: {value:g} would mean {value:g}%. "
-                            f"For {100 * value:g}%, enter {100 * value:g}")
+                            + (f"For {percent}%, enter {percent}" if float(percent) > 1.0
+                               else "Enter 0, or a number above 1 and up to 100"))
     return value
 
 
@@ -611,8 +633,16 @@ class Settings:
 
     def bar(self) -> calls.Bar:
         """What a gene must reach to be counted."""
+        searched = {}
+        for name in NUCLEOTIDE:
+            pair = tuple(value if source in ("own", "all") else None
+                         for value, source in (self.cutoff(name, "identity"),
+                                               self.cutoff(name, "coverage")))
+            if pair != (None, None):
+                searched[name] = pair
         return calls.Bar(identity=self.gene_identity, coverage=self.resolved("gene_coverage"),
-                         other_catalogues=self.count_other)
+                         other_catalogues=self.count_other,
+                         coverage_set=self.gene_coverage is not None, searched=searched)
 
     def thresholds(self) -> Thresholds:
         """The engine's thresholds; all Automatic, exactly upstream's own."""
@@ -654,7 +684,7 @@ class Settings:
                            ("partial_coverage", "partial genes ≥ {:g}% coverage"),
                            ("mutation_identity", "mutations ≥ {:g}% identity"),
                            ("mutation_coverage", "mutations ≥ {:g}% coverage"),
-                           ("min_contig", "contigs ≥ {:g} bp")):
+                           ("min_contig", "contigs ≥ {} bp")):
             value = getattr(self, name)
             if value is not None:
                 out.append(text.format(value))
@@ -681,16 +711,35 @@ class Settings:
                            ("min_contig", "--min-contig-length")):
             value = getattr(self, name)
             if value is not None:
-                flags += [flag, f"{value:g}"]
+                # A length is an integer, which {:g} can write as 1e+06.
+                flags += [flag, str(value) if name == "min_contig" else f"{value:g}"]
         return flags
+
+    def moved(self, dbs: Sequence[str]) -> list[tuple[str, str, float, str]]:
+        """(database, kind, cut-off, source) where one of *dbs* keeps neither the value
+        for every database nor its Automatic default."""
+        out = []
+        for name in dbs:
+            if name not in NUCLEOTIDE:
+                continue
+            for kind in ("identity", "coverage"):
+                value, source = self.cutoff(name, kind)
+                if source in ("own", "counted"):
+                    out.append((name, kind, value, source))
+        return out
 
     def describe(self, dbs: Sequence[str] = databases.SCREEN) -> dict[str, str]:
         """Rows for the workbooks' Summary sheets: what was actually used."""
+        moved = self.moved(dbs)
+
         def threshold(value, kind):
+            but = ", ".join(f"{_short(name)} {own:g}%" for name, k, own, _ in moved if k == kind)
             if value is None:
-                return f"Automatic: {automatic_text(kind, dbs)}"
-            return (f"{value:g}% (set by user; applies to every nucleotide database, "
-                    f"replacing the database defaults)")
+                usual = [name for name in dbs if self.cutoff(name, kind)[1] == "automatic"]
+                return (f"Automatic: {automatic_text(kind, usual)}"
+                        + (f", except {but}" if but else ""))
+            return (f"{value:g}% (set by user; applies to every nucleotide database"
+                    + (f" except {but}" if but else "") + ", replacing the database defaults)")
 
         def one(name, automatic):
             value = getattr(self, name)
@@ -699,6 +748,7 @@ class Settings:
                    else f"{self.threads} (set by user)")
         flags = " ".join(self.cli_flags()) or "none (upstream defaults)"
         # Upstream has no flag for these, so the line above would mislead alone.
+        # A cut-off of 0 is a set value, and equals False.
         beyond = [text for name, text in (
             ("gene_identity", "counted-gene identity"),
             ("gene_coverage", "counted-gene coverage"),
@@ -706,8 +756,8 @@ class Settings:
             ("partial_coverage", "partial-gene coverage"),
             ("mutation_identity", "mutation identity"),
             ("mutation_coverage", "mutation coverage"),
-            ("per_database", "cut-offs of single databases")) if getattr(self, name)
-            not in (None, False, {})]
+            ("per_database", "cut-offs of single databases"))
+            if (value := getattr(self, name)) is not None and value is not False and value != {}]
         if beyond:
             flags += f" (upstream has no flag for: {', '.join(beyond)})"
         rows = {"Minimum identity (%)": threshold(self.min_identity, "identity"),
@@ -728,17 +778,11 @@ class Settings:
                     for n in ("mutation_identity", "mutation_coverage")),
                 "Shortest contig searched": ("Automatic: every contig" if self.min_contig is None
                                              else f"{self.min_contig} bp (set by user)")}
-        moved = []
-        for name in dbs:
-            if name not in NUCLEOTIDE:
-                continue
-            for kind in ("identity", "coverage"):
-                value, source = self.cutoff(name, kind)
-                if source in ("own", "counted"):
-                    why = "set by user" if source == "own" else "follows the counted-gene rule"
-                    moved.append(f"{_short(name)} {kind} {value:g}% ({why})")
         if moved:
-            rows["Cut-offs of single databases"] = "; ".join(moved)
+            why = {"own": "set by user", "counted": "follows the counted-gene rule"}
+            rows["Cut-offs of single databases"] = "; ".join(
+                f"{_short(name)} {kind} {value:g}% ({why[source]})"
+                for name, kind, value, source in moved)
         rows["Threads"] = threads
         rows["Equivalent upstream flags"] = flags
         return rows
@@ -840,6 +884,15 @@ def _failed_lately(store: DatabaseStore) -> dict[str, dict]:
     return lately
 
 
+def _add_clinical_sketch(store: DatabaseStore) -> None:
+    try:
+        databases.install_clinical_sketch(store)
+    except OSError as exc:
+        # Without it species outside the Enterobacterales are named from
+        # their MLST scheme, as before: worth a warning, never a failed run.
+        LOG.warning("could not install the clinical species sketch: %s", exc)
+
+
 def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
                      retry: bool = True) -> dict[str, str]:
     """Download whatever first-launch database is missing. Returns failures.
@@ -860,17 +913,13 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
         # A run on slightly biased coverages is better than no run; the next
         # database download fixes it anyway.
         LOG.warning("could not repair the protein reference lengths: %s", exc)
-    try:
-        databases.install_clinical_sketch(store)
-    except OSError as exc:
-        # Without it species outside the Enterobacterales are named from
-        # their MLST scheme, as before: worth a warning, never a failed run.
-        LOG.warning("could not install the clinical species sketch: %s", exc)
     todo = databases.missing(store)
-    if todo:
-        reused = databases.adopt(store, todo, [r for r in runtime.legacy_db_roots()
-                                               if r != rt.db_root])
+    wanted = todo + [f"typing-{key}" for key in databases.organism_missing(store)]
+    if wanted:
+        reused = databases.adopt(store, wanted, [r for r in runtime.legacy_db_roots()
+                                                 if r != rt.db_root])
         todo = [name for name in todo if name not in reused]
+    _add_clinical_sketch(store)
     organism_todo = databases.organism_missing(store)
     if not todo and not organism_todo:
         return {}
@@ -894,6 +943,7 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
         LOG.info("first launch: downloading %d database(s): %s",
                  len(todo), ", ".join(todo))
         failures.update(databases.install(store, todo, progress=progress))
+        _add_clinical_sketch(store)  # the species database may just have arrived
     if organism_todo:
         # The organism typing data the zip may not carry: the Ridom spa
         # database, hicap's GPL-3.0 cap set and ShigEiFinder's gene sets. The
@@ -915,16 +965,23 @@ def _run_info(store: DatabaseStore, used: Sequence[str], missing: Sequence[str],
                         for name in list(used) + [n for n in ("pubmlst", "lineage", "species", "sccmec")
                                                   if store.is_installed(n)])
     t = config.thresholds
+    moved = settings.moved(used)
     if settings.min_identity is None and settings.min_coverage is None:
         nucleotide = (f"nucleotide >= {t.min_identity:g}% identity / {t.min_coverage:g}% "
                       "coverage (per-database defaults apply)")
     else:
-        identity = (automatic_text("identity", used) if settings.min_identity is None
-                    else f"{t.min_identity:g}% (set by user)")
-        coverage = (automatic_text("coverage", used) if settings.min_coverage is None
-                    else f"{t.min_coverage:g}% (set by user)")
-        nucleotide = (f"nucleotide >= {identity} identity / {coverage} coverage; a value set "
-                      "by the user applies to every nucleotide database")
+        usual = {kind: [name for name in used if settings.cutoff(name, kind)[1] == "automatic"]
+                 for kind in ("identity", "coverage")}
+        identity = (automatic_text("identity", usual["identity"])
+                    if settings.min_identity is None else f"{t.min_identity:g}% (set by user)")
+        coverage = (automatic_text("coverage", usual["coverage"])
+                    if settings.min_coverage is None else f"{t.min_coverage:g}% (set by user)")
+        nucleotide = f"nucleotide >= {identity} identity / {coverage} coverage"
+        if not moved:
+            nucleotide += "; a value set by the user applies to every nucleotide database"
+    if moved:
+        nucleotide += ", except " + ", ".join(f"{_short(name)} {kind} {value:g}%"
+                                              for name, kind, value, _ in moved)
     thresholds = (f"{nucleotide}; protein: NCBI's curated identity cut-off for each gene "
                   f"family ({t.protein_min_identity:g}% where it sets none) / "
                   f"{t.protein_min_coverage:g}% coverage"
@@ -1105,18 +1162,31 @@ def _put_in_place(partial: Path, path: Path) -> None:
     os.replace(partial, path)
 
 
-def _save(path: Path, write, content, info: excel.RunInfo, **options) -> None:
+def _stamp(path: Path) -> int | None:
+    """When *path* was last written; None when it is not there."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _save(path: Path, write, content, info: excel.RunInfo, **options) -> int | None:
     """Save a workbook under a temporary name, then put it in place: a full disk or a
-    lost network share must not destroy the workbook that is there."""
+    lost network share must not destroy the workbook that is there.
+
+    Returns the :func:`_stamp` of the workbook it replaced.
+    """
     partial = _partial(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         write(content, partial, info, **options)
+        replaced = _stamp(path)
         _put_in_place(partial, path)
         for old in path.parent.glob("~*.part"):  # left by runs that were killed
             with contextlib.suppress(OSError):
                 if time.time() - old.stat().st_mtime > 86400:
                     old.unlink()
+        return replaced
     except BaseException as exc:
         # The failed writer still has the file open, and Windows deletes no open file.
         traceback.clear_frames(exc.__traceback__)
@@ -1226,6 +1296,24 @@ def _unreadable_sketches(store: DatabaseStore) -> dict[str, str]:
                        "(the log says how to repair it)"}
 
 
+def _blast_input(path: Path, workdir: Path) -> Path:
+    """*path*, or a copy of it in *workdir* when makeblastdb cannot take the path.
+
+    It refuses a path with a space, and not every drive has the 8.3 short names winsafe
+    would use instead. The file's own name counts too: the engine unpacks a .gz under it.
+    """
+    if winsafe.is_safe(path.name) and winsafe.is_safe(winsafe.safe_path(str(path))):
+        return path
+    try:
+        validate_fasta(path)
+    except HydraError:
+        return path  # the engine refuses it too, and its message names the user's file
+    workdir.mkdir(parents=True, exist_ok=True)
+    copy = workdir / f"assembly{path.suffix}"
+    shutil.copyfile(path, copy)
+    return copy
+
+
 def _run_genome(pipeline: Pipeline, genome: Genome, shortest: int | None,
                 workdir: Path) -> SampleResult:
     """The engine's result for one genome.
@@ -1234,7 +1322,8 @@ def _run_genome(pipeline: Pipeline, genome: Genome, shortest: int | None,
     with a limit set, every step gets a copy without the shorter contigs.
     """
     if not shortest:
-        [result] = pipeline.run({genome.name: genome.path}, {}, workdir)
+        [result] = pipeline.run({genome.name: _blast_input(genome.path, workdir)}, {}, workdir)
+        result.inputs = [str(genome.path)]
         return result
     validate_fasta(genome.path)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -1338,6 +1427,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     workbook_errors: dict[str, str] = {}
     failed: dict[str, str] = {}
     genomes = _keep_reports(genomes, outdir)
+    before = {g.name: _stamp(_workbook_path(outdir, g.name)) for g in genomes}
     LOG.info("%d assembl%s: %s", len(genomes), "y" if len(genomes) == 1 else "ies",
              ", ".join(g.name for g in genomes))
     try:
@@ -1368,8 +1458,13 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                     # Again, in case the folder was deleted during the analysis.
                     if not _claim(outdir, genome.name, genome):
                         raise OSError("another assembly has its name in the results folder")
-                    _save(path, excel.write_genome_workbook, result, info,
-                          databases=databases.SCREEN)
+                    replaced = _save(path, excel.write_genome_workbook, result, info,
+                                     databases=databases.SCREEN)
+                    if replaced not in (None, before[genome.name]):
+                        LOG.warning("%s changed while this run was going on: another run probably "
+                                    "analysed the same file into this folder. The report there is "
+                                    "now this run's (%s). To keep both, give each run its own "
+                                    "results folder", path.name, settings.summary())
                     # A second window with the same file gives the name back if it is closed.
                     with contextlib.suppress(OSError):
                         _write_note(path.with_name(SOURCE_FILE), genome)

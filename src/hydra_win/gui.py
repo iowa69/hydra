@@ -590,7 +590,7 @@ class App:
         status.pack(side="left", fill="x", expand=True, padx=(gap * 2, 0))
         self.status = ttk.Label(status, text="Ready", anchor="w")
         self.status.pack(side="top", fill="x")
-        _wrap(self.status, status)
+        _wrap(self.status, status, margin=int(4 * self.scale))  # the label has padding of its own
         self.bar = ttk.Progressbar(status, mode="determinate", maximum=1000)
         self.bar.pack(side="top", fill="x", pady=(int(4 * self.scale), 0))
 
@@ -705,7 +705,7 @@ class App:
             self.out_var.set(chosen)
 
     def remove_selected(self) -> None:
-        if self.busy:
+        if self.busy and not self.db_work:
             return
         doomed = {int(iid[1:]) for iid in self.tree.selection()}
         self.files = [p for i, p in enumerate(self.files) if i not in doomed]
@@ -713,7 +713,7 @@ class App:
         self._refresh()
 
     def clear(self) -> None:
-        if self.busy:
+        if self.busy and not self.db_work:
             return
         self.files.clear()
         self.row_state.clear()
@@ -791,17 +791,16 @@ class App:
 
     def _update_buttons(self) -> None:
         n = len(self.files)
-        idle = "normal" if not self.busy else "disabled"
+        # Work on the databases uses neither the genomes nor the options: only Run waits for it.
+        free = not self.busy or bool(self.db_work)
+        idle = "normal" if free else "disabled"
         for button in (self.files_button, self.folder_button, self.browse_button,
                        self.settings_button):
             button.configure(state=idle)
-        if self.db_work:  # genomes can be added while the databases arrive
-            self.files_button.configure(state="normal")
-            self.folder_button.configure(state="normal")
-        self.clear_button.configure(state="normal" if n and not self.busy else "disabled")
+        self.clear_button.configure(state="normal" if n and free else "disabled")
         self.remove_button.configure(
-            state="normal" if self.tree.selection() and not self.busy else "disabled")
-        self.cumulative_check.configure(state="normal" if n > 1 and not self.busy else "disabled")
+            state="normal" if self.tree.selection() and free else "disabled")
+        self.cumulative_check.configure(state="normal" if n > 1 and free else "disabled")
         self.run_button.configure(state="normal" if n and not self.busy else "disabled")
 
     def table_snapshot(self) -> list[dict]:
@@ -814,7 +813,7 @@ class App:
 
     # ------------------------------------------------------------- settings
     def open_settings(self) -> SettingsDialog | None:
-        if self.busy:
+        if self.busy and not self.db_work:
             return None
         if self.settings_dialog is not None:
             self.settings_dialog.win.lift()
@@ -1286,9 +1285,10 @@ class DatabasesDialog:
         self.tree.bind("<Configure>", lambda _e: app.root.after_idle(self._show_missing))
         self.detail = tk.Label(body, text="", font=f["small"], bg=C["card"], fg=C["text"],
                                justify="left", wraplength=int(760 * s))
-        self.detail.pack(anchor="w", pady=(int(8 * s), 0))
+        # Packed from the bottom, before the list: on a small screen the list gives way.
+        self.detail.pack(side="bottom", anchor="w", pady=(int(8 * s), 0), before=frame)
         buttons = tk.Frame(body, bg=C["card"])
-        buttons.pack(fill="x", pady=(int(10 * s), 0))
+        buttons.pack(side="bottom", fill="x", pady=(int(10 * s), 0), before=self.detail)
         self.retry_button = ttk.Button(buttons, text="Retry download", command=self.retry)
         self.retry_button.pack(side="left")
         self.import_button = ttk.Button(buttons, text="Import from folder…",
@@ -1302,9 +1302,13 @@ class DatabasesDialog:
         self.fill(self.rows)
         win.update_idletasks()
         root = app.root
-        x = root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2
-        y = root.winfo_rooty() + max(0, (root.winfo_height() - win.winfo_reqheight()) // 4)
-        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        left, top, right, bottom = _work_area(root)
+        bottom -= int(40 * s)      # the title bar
+        width = min(win.winfo_reqwidth(), right - left)
+        height = min(win.winfo_reqheight(), bottom - top)
+        x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+        y = root.winfo_rooty() + max(0, (root.winfo_height() - height) // 4)
+        win.geometry(f"{width}x{height}+{max(left, x)}+{max(top, min(y, bottom - height))}")
         win.deiconify()
         if app.quiet:
             win.attributes("-topmost", True)

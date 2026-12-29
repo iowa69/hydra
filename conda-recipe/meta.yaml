@@ -1,5 +1,5 @@
 {% set name = "hydra-amr" %}
-{% set version = "1.5.0beta" %}
+{% set version = "1.5.0" %}
 
 package:
   name: {{ name|lower }}

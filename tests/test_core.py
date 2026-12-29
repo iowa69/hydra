@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import subprocess
 import sys
@@ -52,6 +53,17 @@ def test_translate_uses_bacterial_start():
     # GTG is a valid bacterial start codon and is rendered as methionine.
     assert translate("GTGAAATAA").startswith("M")
     assert translate("ATGAAATAA") == "MK*"
+
+
+@pytest.mark.parametrize("suffix, module", [(".GZ", "gzip"), (".Bz2", "bz2"), (".XZ", "lzma")])
+def test_a_compressed_assembly_is_read_whatever_the_case_of_its_suffix(tmp_path, suffix, module):
+    from hydra_amr.seqio import read_fasta, validate_fasta
+
+    path = tmp_path / f"S1.FASTA{suffix}"
+    with importlib.import_module(module).open(path, "wt") as handle:
+        handle.write(">contig1\nACGT\nAC\n")
+    validate_fasta(path)
+    assert list(read_fasta(path)) == [("contig1", "ACGTAC")]
 
 
 @pytest.mark.parametrize("path,expected", [

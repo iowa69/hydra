@@ -19,9 +19,11 @@ Linux test suite exercises the same code the Windows build runs.
 
 from __future__ import annotations
 
+import functools
 import os
 import subprocess
 import threading
+import zlib
 from pathlib import Path
 from typing import Callable
 
@@ -169,8 +171,29 @@ def hook(cmd: list[str], has_input: bool) -> tuple[list[str], dict]:
     return cmd, kwargs
 
 
+def _in_safe_folder(type_assembly: Callable) -> Callable:
+    """*type_assembly* with a work folder makeblastdb can write to.
+
+    The engine names that folder after the genome, and makeblastdb refuses an
+    ``-out`` with a space in it, quoted or not. The 8.3 short name :func:`safe_path`
+    falls back on does not exist on exFAT sticks and some data drives.
+    """
+    @functools.wraps(type_assembly)
+    def wrapper(*args, workdir=None, **kwargs):
+        if workdir is not None and not is_safe(Path(workdir).name):
+            folder = Path(workdir)
+            # Each name keeps a folder of its own: the engine reuses files it finds there.
+            workdir = folder.with_name(f"genome-{zlib.crc32(os.fsencode(folder.name)):08x}")
+        return type_assembly(*args, workdir=workdir, **kwargs)
+    return wrapper
+
+
 def install() -> None:
-    """Route every upstream subprocess through :func:`hook`."""
+    """Route every upstream subprocess through :func:`hook`, and organism typing
+    through a work folder without the genome's own name when BLAST+ cannot take it."""
     from hydra_amr import utils  # noqa: PLC0415
+    from hydra_amr.typing.organisms import registry  # noqa: PLC0415
 
     utils.RUN_HOOK = hook
+    if not hasattr(registry.type_assembly, "__wrapped__"):
+        registry.type_assembly = _in_safe_folder(registry.type_assembly)

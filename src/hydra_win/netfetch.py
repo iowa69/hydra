@@ -24,6 +24,7 @@ logged and recorded per database (:mod:`hydra_win.databases`).
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import http.client
 import logging
@@ -212,6 +213,49 @@ def _short(exc) -> str:
     return text.splitlines()[0][:200] if text else ""
 
 
+#: The PowerShell processes at work, which must not outlive HYDRA-Win.
+_children: set[subprocess.Popen] = set()
+_children_lock = threading.Lock()
+_quitting = False
+
+
+def _run_child(command: list[str], timeout: float, **kwargs) -> subprocess.CompletedProcess:
+    """subprocess.run() for a child that ends when HYDRA-Win does. The time limit is kept
+    by this process: without it, a download goes on for as long as data arrives."""
+    with _children_lock:  # so that quitting finds every child that was started
+        if _quitting:
+            raise HydraError("HYDRA-Win is closing")
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   **kwargs)
+        _children.add(process)
+    try:
+        with process:
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()  # Windows: lets the threads reading its output end
+                raise
+            except BaseException:  # Ctrl+C
+                process.kill()
+                raise
+    finally:
+        with _children_lock:
+            _children.discard(process)
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
+
+
+@atexit.register
+def _end_children() -> None:
+    """Downloads run in daemon threads, which stop where they are when the program ends."""
+    global _quitting
+    with _children_lock:
+        _quitting = True
+        for process in _children:
+            with contextlib.suppress(OSError):
+                process.kill()
+
+
 def _system_proxy(url: str) -> str | None:
     """The proxy Windows would use for *url* (PAC and WPAD included), or None."""
     if not WINDOWS:
@@ -224,11 +268,11 @@ def _system_proxy(url: str) -> str | None:
               "if($r.AbsoluteUri -ne $u.AbsoluteUri){$r.AbsoluteUri}")
     proxy = None
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                             capture_output=True, encoding="oem", errors="replace", timeout=30,
-                             stdin=subprocess.DEVNULL, creationflags=0x08000000)
+        out = _run_child(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                         encoding="oem", errors="replace", timeout=30,
+                         stdin=subprocess.DEVNULL, creationflags=0x08000000)
         proxy = (out.stdout or "").strip() or None
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, HydraError) as exc:
         LOG.debug("could not ask Windows for its proxy: %s", exc)
     _proxy_cache[host] = proxy
     if proxy:
@@ -271,10 +315,9 @@ def _via_windows(url: str, dest: Path) -> Path:
               "$w.DownloadFile($env:HYDRA_URL,$env:HYDRA_DEST)")
     env = dict(os.environ, HYDRA_URL=url, HYDRA_DEST=str(dest))
     # PowerShell writes its errors in the OEM code page, not in UTF-8.
-    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                         capture_output=True, encoding="oem", errors="replace",
-                         timeout=TIMEOUT * 3, env=env,
-                         stdin=subprocess.DEVNULL, creationflags=0x08000000)
+    out = _run_child(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                     encoding="oem", errors="replace", timeout=TIMEOUT * 3, env=env,
+                     stdin=subprocess.DEVNULL, creationflags=0x08000000)
     if out.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         message = (out.stderr or out.stdout or "").strip().splitlines()
         raise HydraError(message[0] if message else f"exit code {out.returncode}")

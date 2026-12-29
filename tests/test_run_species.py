@@ -238,7 +238,7 @@ def test_every_step_leaves_out_the_same_contigs(run, tmp_path, caplog, file_name
     # The report is about the user's file, which is as it was.
     assert sample.inputs == [str(genome)] and genome.read_bytes() == before
     report = summary(result.workbooks["S1"])
-    assert report["Input file"] == file_name
+    assert report["Input file"] == str(genome)
     assert "3000 bp" in report["Warnings"] and "2 of 4" in report["Warnings"]
     assert "1746 bp" in report["Warnings"]
     assert any("2 of 4" in r.getMessage() and "S1" in r.getMessage() for r in caplog.records)

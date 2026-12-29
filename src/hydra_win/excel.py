@@ -8,7 +8,9 @@ viewer, and the tests can check them.
 
 from __future__ import annotations
 
+import math
 import re
+import textwrap
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -26,13 +28,14 @@ from hydra_amr.typing.organisms import _hinf_nmen_common as capsule_wording
 from hydra_amr.typing.organisms import registry as organisms
 
 from . import calls as confidence
+from .calls import tool_bar
 
 # ---------------------------------------------------------------- categories
 AMR = "AMR"
 STRESS = "Stress"
 MUTATION = "Point mutation"
-VIRULENCE = "Virulence"
-PLASMID = "Plasmid"
+VIRULENCE = confidence.VIRULENCE
+PLASMID = confidence.PLASMID
 TYPING = "Typing"
 OTHER = "Other"
 CATEGORY_ORDER = (AMR, STRESS, MUTATION, VIRULENCE, PLASMID, TYPING, OTHER)
@@ -150,13 +153,71 @@ def _fill(colour: str | None) -> PatternFill | None:
 
 
 _ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+#: Not characters at all, such as the undecodable part of a file name: a workbook
+#: that holds one is damaged.
+_NOT_TEXT = re.compile("[\ud800-\udfff\ufffe\uffff]")
 
 
 def _clean(value):
     """Excel refuses control characters; strip them from free text."""
     if isinstance(value, str):
-        return _ILLEGAL.sub("", value)
+        return _NOT_TEXT.sub("\ufffd", _ILLEGAL.sub("", value))
     return value
+
+
+class _Sheet(Worksheet):
+    """A sheet that cleans whatever is written to it."""
+
+    def cell(self, row, column, value=None):
+        return super().cell(row, column, _clean(value))
+
+
+class _Book(Workbook):
+    """A workbook, empty at first, of such sheets."""
+
+    def __init__(self):
+        super().__init__()
+        self.remove(self.active)
+
+    def create_sheet(self, title=None, index=None):
+        ws = super().create_sheet(title, index)
+        ws.__class__ = _Sheet  # openpyxl always makes its own kind
+        return ws
+
+
+def _note(text: str) -> Comment:
+    """A cell note in a box as large as its text: Excel hides what does not fit."""
+    text = _clean(text)
+    return Comment(text, "HYDRA-Win", width=320, height=20 + 16 * _lines(text, 48))
+
+
+def _no_formulas(wb: Workbook) -> None:
+    """Keep text that starts with '=', such as a contig name, as text: openpyxl takes
+    it for a formula, and the workbooks hold none."""
+    for ws in wb:
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+
+
+#: What the engine advises when typing data is missing: commands HYDRA-Win has not got.
+_ENGINE_ADVICE = re.compile(
+    r"(?P<install>Install it with:\s+hydra db .*)"
+    r"|(?:[Rr]e-)?[Rr]un (?:the module's fetch\(\)(?: first)?|the \w+ fetch step|'hydra db [^']*')"
+    r"(?: or 'hydra db [^']*')?"
+    r"|(?<=\()hydra db [^)]*(?=\))", re.DOTALL)
+APP_ADVICE = "open Databases… and use Retry download or Import from folder"
+#: The folder or file it names before that advice, which says nothing to a user.
+_ENGINE_PATH = re.compile(
+    r" (?:\(|under |at )(?:[A-Za-z]:)?[\\/][^;]*?(?=, so the |; " + APP_ADVICE + ")")
+
+
+def app_advice(text: str) -> str:
+    """A caveat or warning of the engine, with advice that can be followed in HYDRA-Win."""
+    advised = _ENGINE_ADVICE.sub(
+        lambda found: ("To install it, " if found["install"] else "") + APP_ADVICE, text or "")
+    return text if advised == text else _ENGINE_PATH.sub("", advised)
 
 
 # ---------------------------------------------------------------- hit tables
@@ -433,11 +494,11 @@ def write_hit_table(ws: Worksheet, hits: Sequence[Hit], *, leading: Sequence[tup
                 horizontal="center", vertical="center", wrap_text=True)
         ws.row_dimensions[1].height = 64
         inferred = titles.index("Reference codon (INFERRED by parsimony, no reference CDS)") + 1
-        ws.cell(row=1, column=inferred).comment = Comment(
+        ws.cell(row=1, column=inferred).comment = _note(
             "AMRFinderPlus ships reference proteins, not coding sequences, for the "
             "point-mutation genes, so the reference codon cannot be read from a reference. "
             "This is the codon for the reference amino acid that differs least from the "
-            "codon read in the isolate: an inference, not an observation.", "HYDRA-Win")
+            "codon read in the isolate: an inference, not an observation.")
     if with_mutation_summary:
         col = titles.index("Mutation: what changed") + 1
         ws.column_dimensions[get_column_letter(col)].width = 60
@@ -506,7 +567,7 @@ def amr_verdicts(hits: Sequence[Hit], bar: confidence.Bar = confidence.AUTOMATIC
             # found must not be outvoted by a nucleotide match made primary.
             shown = lc.shown
             out.append((lc, confidence.judge(
-                [shown] + [c for c in lc.calls if c is not shown], bar)))
+                [shown] + [c for c in lc.calls if c is not shown], bar, lc.category)))
     return out
 
 
@@ -517,7 +578,7 @@ def verdict_text(locus: "Locus", verdict: confidence.Verdict,
     # VFDB and PlasmidFinder have no protein search behind them, so asking the
     # question of a virulence gene would label every one of them "not counted".
     if locus.category in (AMR, STRESS) and not confidence.is_reported(locus.calls, bar):
-        return confidence.NOT_COUNTED
+        return confidence.NOT_COUNTED + (f"; {verdict.reason}" if verdict.reason else "")
     if verdict.confident:
         return "confident" + (f" ({verdict.evidence})" if verdict.evidence else "")
     return f"check: {verdict.reason}"
@@ -541,39 +602,6 @@ def amr_rows(result: SampleResult) -> tuple[list[Hit], list[Hit], dict[int, str]
     return sort_hits(counted), sort_hits(check) + sort_hits(other), labels
 
 
-#: What each category's own source tool counts as a call. AMR and stress genes
-#: come from AMRFinderPlus and keep its curated per-family rules; VFDB is
-#: normally run through abricate, and PlasmidFinder publishes its own defaults.
-#: Both are the figures tabulated in docs/how-it-works.md.
-TOOL_BARS = {
-    VIRULENCE: (80.0, 80.0, "abricate"),  # abricate, the usual way VFDB is run
-    PLASMID: (95.0, 60.0, "PlasmidFinder"),  # PlasmidFinder's own web defaults
-}
-
-
-def tool_bar(cat: str, bar: confidence.Bar) -> confidence.Bar:
-    """*bar* as it applies to *cat*: on Automatic, that category's own tool rule.
-
-    Judging a plasmid replicon against AMRFinderPlus's 90% coverage made
-    HYDRA-Win stricter than PlasmidFinder itself, which asks 60%, so a real
-    IncHI2A replicon that PlasmidFinder reports fell to the to-check list.
-    Automatic is meant to match what each catalogue's own tool would say. A
-    value the user sets is theirs, and still applies to every category.
-    """
-    if cat not in TOOL_BARS:
-        return bar
-    identity, coverage, source = TOOL_BARS[cat]
-    set_by_user = bar.identity is not None
-    return replace(
-        bar,
-        identity=bar.identity if set_by_user else identity,
-        identity_source="user" if set_by_user else source,
-        coverage=(coverage if bar.coverage == confidence.CONFIDENT_COVERAGE
-                  else bar.coverage),
-        partial_counts=True,
-    )
-
-
 def category_rows(result: SampleResult, cat: str
                   ) -> tuple[list[Hit], list[Hit], dict[int, str]]:
     """(genes that clear the bar, genes that do not, id -> Confident call cell).
@@ -582,7 +610,7 @@ def category_rows(result: SampleResult, cat: str
     lists alive for as long as the labels: they are keyed by id().
     """
     counted, check, labels = [], [], {}
-    bar = tool_bar(cat, confidence.bar_of(result))
+    bar = confidence.bar_of(result)
     for locus, verdict in amr_verdicts(result.hits, bar, cats=(cat,)):
         row = replace(locus.shown, primary=True)
         labels[id(row)] = verdict_text(locus, verdict, bar)
@@ -737,16 +765,18 @@ def headline(result: SampleResult, missing: dict | None = None) -> dict:
 def organism_typing_absence(result: SampleResult) -> str:
     """Why there is no organism-specific call, in the width of a table cell.
 
-    Three different things, and a reader must not have to guess which: no
+    Four different things, and a reader must not have to guess which: no
     module covers this species, or one does and its data is not installed, or
-    one ran and determined nothing.
+    it failed, or it ran and determined nothing.
     """
     chosen = organisms.select(result.species, result.mlst)
     if not chosen:
         return "no module for this species"
     for warning in result.warnings:
-        if "typing skipped" in warning or "typing failed" in warning:
+        if "typing skipped" in warning:
             return "data not installed"
+        if "typing failed" in warning:
+            return "typing failed (see Warnings)"
     return "not determined"
 
 
@@ -804,6 +834,12 @@ def _section(ws: Worksheet, row: int, title: str) -> int:
     return row + 1
 
 
+def input_text(result: SampleResult) -> str:
+    """The full path of the assembly: many are called contigs.fasta, and only the folder
+    says which isolate one is."""
+    return "; ".join(str(Path(p).absolute()) for p in result.inputs)
+
+
 def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> None:
     ws.cell(row=1, column=1, value=f"HYDRA-Win report: {result.sample}").font = TITLE_FONT
     row = 3
@@ -814,7 +850,7 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
         row += 1
     row = _section(ws, row, "Identification")
     row = _kv(ws, row, "Assembly", result.sample)
-    row = _kv(ws, row, "Input file", "; ".join(Path(p).name for p in result.inputs))
+    row = _kv(ws, row, "Input file", input_text(result))
     sp = result.species
     row = _kv(ws, row, "Species", sp.name)
     row = _kv(ws, row, "Species confidence", sp.confidence)
@@ -891,14 +927,16 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
                   colour=MISSING_FILL if is_undetermined(typing.call) else None)
     if not result.typing:
         row = _kv(ws, row, "Lineage / serotype typing",
-                  "no scheme applies to this species")
+                  organism_typing_absence(result)
+                  if organisms.select(result.species, result.mlst)
+                  else "no scheme applies to this species")
 
     row += 1
     row = _section(ws, row, "Assembly QC")
     for key, title in QC_LABELS.items():
         if key in result.qc:
             row = _kv(ws, row, title, result.qc[key])
-    row = _kv(ws, row, "Warnings", "; ".join(result.warnings) or "none")
+    row = _kv(ws, row, "Warnings", "; ".join(map(app_advice, result.warnings)) or "none")
 
     row += 1
     row = _section(ws, row, "Settings used")
@@ -998,13 +1036,22 @@ def typing_rows(result: SampleResult) -> list[list]:
     for typing in organism_first:
         kind = "Organism typing" if typing.organism else "Lineage / element typing"
         rows.append([kind, typing.organism or ANY_ORGANISM, typing.heading, typing.call,
-                     typing.lineage, typing.loci, evidence_text(typing), typing.note,
+                     typing.lineage, typing.loci, evidence_text(typing), app_advice(typing.note),
                      "", None, None, "", None, None])
     for hit in sort_hits(h for h in result.hits if category(h) == TYPING):
         rows.append(["Serotype locus", "-", hit.database, hit.gene, hit.product, "",
                      "", hit.note, hit.sequence, hit.start, hit.end, hit.strand,
                      round(hit.identity_pct, 2), round(hit.coverage_pct, 2)])
     return rows
+
+
+#: The most lines a row can show: Excel's tallest row, 409.5 points, holds about 27.
+MAX_LINES = 25
+
+
+def _lines(text, width: int) -> int:
+    """How many lines *text* takes, wrapped in a column *width* characters wide."""
+    return sum(len(textwrap.wrap(line, width)) or 1 for line in str(text or "").split("\n"))
 
 
 def write_typing(ws: Worksheet, result: SampleResult) -> int:
@@ -1034,8 +1081,7 @@ def write_typing(ws: Worksheet, result: SampleResult) -> int:
         for c, value in enumerate(values, start=1):
             cell = ws.cell(row=r, column=c, value=_clean(value))
             cell.border = CELL_BORDER
-            if c in (7, 8):
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
+            cell.alignment = Alignment(wrap_text=c in (7, 8), vertical="top")
             if undetermined and c == 4:
                 cell.fill = _fill(MISSING_FILL)
             elif not_assessed and c == 4:
@@ -1046,7 +1092,11 @@ def write_typing(ws: Worksheet, result: SampleResult) -> int:
     ws.auto_filter.ref = (f"A{header_row}:{get_column_letter(len(TYPING_COLUMNS))}"
                           f"{header_row + len(rows)}")
     _autosize(ws, maximum=60, skip_rows=header_row - 1)
-    ws.column_dimensions["G"].width = 60
+    # Wider only for evidence that would need a taller row than Excel has, such as
+    # the islands of a Salmonella: its end would be hidden.
+    ws.column_dimensions["G"].width = next(
+        (width for width in (60, 90, 120)
+         if all(_lines(values[6], width) <= MAX_LINES for values in rows)), 150)
     ws.column_dimensions["H"].width = 70
     return len(rows)
 
@@ -1142,10 +1192,11 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
     for _floor, colour, band in IDENTITY_BANDS:
         cell = ws.cell(row=legend_row, column=col, value=band)
         cell.fill = _fill(colour)
-        cell.alignment = Alignment(horizontal="center")
+        cell.alignment = Alignment(horizontal="center", shrink_to_fit=True)
         col += 1
     cell = ws.cell(row=legend_row, column=col, value="mutation")
     cell.fill = _fill(MUTATION_COLOUR)
+    cell.alignment = Alignment(horizontal="center", shrink_to_fit=True)
     ws.cell(row=legend_row, column=col + 1, value="italic = partial coverage").font = PARTIAL_FONT
 
     header_row = 5
@@ -1160,8 +1211,13 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
         ws.cell(row=header_row, column=c).alignment = Alignment(
             horizontal="center", vertical="bottom", text_rotation=90)
     ws.row_dimensions[header_row].height = 80
+    for c in (len(titles) - 3, len(titles) - 2):
+        ws.cell(row=header_row, column=c).comment = _note(
+            "Identity and coverage of one call: the most identical of those that cover enough "
+            "of the gene to be counted, or of all calls if none does.")
 
     row = header_row
+    wide: set[int] = set()  # columns holding a text that must not be shrunk
     for locus in loci:
         row += 1
         p = locus.shown
@@ -1172,6 +1228,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             cell = ws.cell(row=row, column=c, value=_clean(value))
             cell.fill = cat_fill
             cell.border = CELL_BORDER
+        cell.alignment = Alignment(wrap_text=True)  # the verdict, the last of them
         best_by_db: dict[str, Hit] = {}
         for call in locus.calls:
             current = best_by_db.get(call.database)
@@ -1186,9 +1243,14 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             if cat == MUTATION:
                 # A mutation row states the change, not the gene's identity.
                 cell.value = _clean(change_text(call))
-                cell.alignment = Alignment(horizontal="center", shrink_to_fit=True)
+                # A caveat ("cut by contig end - not assessed") has to be readable.
+                long = len(str(cell.value)) > 14
+                cell.alignment = Alignment(horizontal="center", wrap_text=long,
+                                           shrink_to_fit=not long)
+                if long:
+                    wide.add(first_db + offset)
                 cell.fill = _fill(type_colour(call))
-                cell.comment = Comment(_clean(mutation_summary(call)), "HYDRA-Win")
+                cell.comment = _note(_clean(mutation_summary(call)))
             else:
                 cell.value = round(call.identity_pct, 1)
                 cell.number_format = "0.0"
@@ -1198,16 +1260,16 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             if font is not None:
                 cell.font = font
             if cat != MUTATION and call.gene != p.gene:
-                cell.comment = Comment(f"{name}: {call.gene}", "HYDRA-Win")
+                cell.comment = _note(f"{name}: {call.gene}")
         tail_col = first_db + len(db_columns)
-        best = max(locus.calls, key=lambda h: (h.coverage_pct >= bar.coverage,
-                                               h.identity_pct))
+        best = max(locus.calls, key=lambda h: (
+            h.coverage_pct >= tool_bar(cat, bar, h.database).coverage, h.identity_pct))
         strand = p.strand or "+"
         where = f"{p.sequence}:{min(p.start, p.end)}-{max(p.start, p.end)} ({strand})"
         detail = mutation_detail(p) if cat == MUTATION else None
         if detail is not None and detail.location:
             where = f"{detail.location}; gene {where}"
-        values = (round(best.identity_pct, 2), round(p.coverage_pct, 2), len(best_by_db), where)
+        values = (round(best.identity_pct, 2), round(best.coverage_pct, 2), len(best_by_db), where)
         for offset, value in enumerate(values):
             cell = ws.cell(row=row, column=tail_col + offset, value=_clean(value))
             cell.border = CELL_BORDER
@@ -1219,13 +1281,13 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             best_cell.font = tail_font
 
     ws.freeze_panes = ws.cell(row=header_row + 1, column=4)
-    ws.column_dimensions["D"].width = 34
+    ws.column_dimensions["D"].width = 54
     ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(titles))}{max(row, header_row)}"
     ws.column_dimensions["A"].width = 16
     ws.column_dimensions["B"].width = 28
     ws.column_dimensions["C"].width = 26
     for c in range(first_db, first_db + len(db_columns)):
-        ws.column_dimensions[get_column_letter(c)].width = 7
+        ws.column_dimensions[get_column_letter(c)].width = 17 if c in wide else 7
     tail_col = first_db + len(db_columns)
     for offset, width in enumerate((10, 10, 10, 40)):
         ws.column_dimensions[get_column_letter(tail_col + offset)].width = width
@@ -1238,9 +1300,8 @@ def write_genome_workbook(result: SampleResult, path: Path, info: RunInfo | None
     info = info or RunInfo()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Summary"
+    wb = _Book()
+    ws = wb.create_sheet("Summary")
     write_genome_summary(ws, result, info)
     ordered = sort_hits(result.hits)
     counted, left_out, labels = amr_rows(result)
@@ -1271,6 +1332,7 @@ def write_genome_workbook(result: SampleResult, path: Path, info: RunInfo | None
                     with_mutation_summary=True,
                     labels=confident_labels(result.hits, confidence.bar_of(result)))
     write_pivot(wb.create_sheet("Pivot"), result, databases)
+    _no_formulas(wb)
     wb.save(path)
     return path
 
@@ -1286,72 +1348,76 @@ MATRICES = (
 
 def cumulative_summary_rows(results: Sequence[SampleResult],
                             missing: dict | None = None) -> tuple[list[str], list[list]]:
-    typing_schemes: list[str] = []
+    typing_schemes: list[tuple[str, str]] = []
     for result in results:
         for typing in result.typing:
-            if typing.scheme not in typing_schemes:
-                typing_schemes.append(typing.scheme)
+            if (typing.organism, typing.scheme) not in typing_schemes:
+                typing_schemes.append((typing.organism, typing.scheme))
     titles = (["Assembly", "Species", "Species confidence", "MLST scheme", "ST",
                "MLST profile", "Organism typing (headline)"]
-              + [_scheme_column(results, s) for s in typing_schemes]
+              + [_scheme_column(results, *key) for key in typing_schemes]
               + list(SCORE_LABELS.values())
               + [COUNT_LABELS[c] + " (n)" for c in COUNT_LABELS] + ["AMR drug classes (n)"]
-              + ["AMR genes", TO_CHECK_TITLE, OTHER_TITLE, "Point mutations / disruptions",
-                 "Virulence genes",
+              + ["AMR genes", TO_CHECK_TITLE, OTHER_TITLE, COUNT_LABELS[STRESS],
+                 "Point mutations / disruptions", "Virulence genes",
                  "Plasmid replicons", "Contigs", "Total length (bp)", "N50 (bp)", "GC (%)",
-                 "Warnings"])
+                 "Warnings", "Input file"])
     rows = []
     for result in results:
-        typing = {t.scheme: t for t in result.typing}
+        typing = {(t.organism, t.scheme): t for t in result.typing}
+        not_run = _modules_not_run(result)
         counts = category_counts(result)
         row = [result.sample, result.species.name, result.species.confidence,
                result.mlst.scheme, mlst_text(result, missing), result.mlst.profile,
-               typing_headline(result) or "no organism module applies"]
-        for scheme in typing_schemes:
-            t = typing.get(scheme)
-            row.append("" if t is None else (
+               typing_headline(result) or organism_typing_absence(result)]
+        for key in typing_schemes:
+            t = typing.get(key)
+            row.append(("not determined" if key[0] in not_run else "") if t is None else (
                 t.call if t.lineage in ("-", "", None) else f"{t.call} ({t.lineage})"))
         row += [_yes_no(result.scores.get(key, "")) for key in SCORE_LABELS]
         row += [counts[c] for c in COUNT_LABELS] + [len(amr_classes(result))]
-        row += [", ".join(primary_genes(result, AMR) + primary_genes(result, STRESS)),
+        row += [", ".join(primary_genes(result, AMR)),
                 "; ".join(amr_to_check(result)),
                 ", ".join(other_catalogue_genes(result)),
+                ", ".join(primary_genes(result, STRESS)),
                 "; ".join(mutation_lines(result)),
                 ", ".join(primary_genes(result, VIRULENCE)),
                 ", ".join(primary_genes(result, PLASMID))]
         row += [result.qc.get("contigs"), result.qc.get("total_length"), result.qc.get("n50"),
-                result.qc.get("gc_percent"), "; ".join(result.warnings)]
+                result.qc.get("gc_percent"), "; ".join(map(app_advice, result.warnings)),
+                input_text(result)]
         rows.append([_clean(v) for v in row])
     return titles, rows
 
 
-def _scheme_column(results: Sequence[SampleResult], scheme: str) -> str:
+def _modules_not_run(result: SampleResult) -> set[str]:
+    """The organisms whose module applies but was skipped or failed: a blank cell under
+    their schemes would read as a negative."""
+    return ({entry.title for entry in organisms.select(result.species, result.mlst)}
+            - {typing.organism for typing in result.typing})
+
+
+def _scheme_column(results: Sequence[SampleResult], organism: str, scheme: str) -> str:
     """A column title for one scheme, naming the organism when there is one.
 
     ``cps`` means a group B streptococcal serotype in one module and a
     meningococcal serogroup in another, and a batch may hold both, so the
     organism has to be part of the column title or the two merge.
     """
-    for result in results:
-        for typing in result.typing:
-            if typing.scheme == scheme:
-                if typing.organism:
-                    return f"{typing.organism}: {typing.heading}"
-                return typing.heading
-    return typing_label(scheme)
+    title = _scheme_title(results, organism, scheme)
+    return f"{organism}: {title}" if organism else title
 
 
 def typing_matrix_data(results: Sequence[SampleResult]):
-    """(columns, cells): columns are (organism, scheme); cells[sample][scheme]."""
-    cells: dict[str, dict[str, TypingResult]] = {}
-    columns: "OrderedDict[str, str]" = OrderedDict()
+    """(columns, cells): columns are (organism, scheme); cells[sample][organism, scheme]."""
+    cells: dict[str, dict[tuple[str, str], TypingResult]] = {}
+    columns: set[tuple[str, str]] = set()
     for result in results:
         per = cells.setdefault(result.sample, {})
         for typing in result.typing:
-            per[typing.scheme] = typing
-            columns.setdefault(typing.scheme, typing.organism or ANY_ORGANISM)
-    ordered = sorted(columns.items(),
-                     key=lambda kv: (kv[1] == ANY_ORGANISM, kv[1].lower(), kv[0].lower()))
+            per[typing.organism, typing.scheme] = typing
+            columns.add((typing.organism, typing.scheme))
+    ordered = sorted(columns, key=lambda key: (key[0] == "", key[0].lower(), key[1].lower()))
     return ordered, cells
 
 
@@ -1370,14 +1436,13 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
         ws.cell(row=1, column=c,
                 value="Typing matrix" if c == 1 else None).font = Font(bold=True)
         ws.cell(row=2, column=c, value=title)
-    for index, (scheme, organism) in enumerate(columns):
-        cell = ws.cell(row=1, column=first + index, value=organism)
+    for index, (organism, _scheme) in enumerate(columns):
+        cell = ws.cell(row=1, column=first + index, value=organism or ANY_ORGANISM)
         cell.alignment = Alignment(text_rotation=90, horizontal="center",
                                    vertical="bottom")
         cell.font = Font(bold=True, color="1F4E78")
         cell.fill = SECTION_FILL
-    _write_header(ws, 2, lead + [_scheme_title(results, scheme)
-                                 for scheme, _organism in columns])
+    _write_header(ws, 2, lead + [_scheme_title(results, *key) for key in columns])
     for index in range(len(columns)):
         ws.cell(row=2, column=first + index).alignment = Alignment(
             text_rotation=90, horizontal="center", vertical="bottom")
@@ -1389,23 +1454,27 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
         ws.cell(row=row, column=1, value=result.sample).border = CELL_BORDER
         ws.cell(row=row, column=2, value=result.species.name).border = CELL_BORDER
         ws.cell(row=row, column=3, value=result.mlst.sequence_type).border = CELL_BORDER
-        ws.cell(row=row, column=4,
-                value=typing_headline(result) or "-").border = CELL_BORDER
-        for index, (scheme, _organism) in enumerate(columns):
-            typing = cells.get(result.sample, {}).get(scheme)
+        ws.cell(row=row, column=4, value=typing_headline(result)
+                or organism_typing_absence(result)).border = CELL_BORDER
+        not_run = _modules_not_run(result)
+        for index, key in enumerate(columns):
+            typing = cells.get(result.sample, {}).get(key)
             cell = ws.cell(row=row, column=first + index,
                            value="" if typing is None else _clean(typing.call))
             cell.border = CELL_BORDER
             if typing is None:
+                if key[0] in not_run:
+                    cell.value = "not determined"
+                    cell.fill = _fill(MISSING_FILL)
                 continue
             if is_undetermined(typing.call):
                 cell.fill = _fill(MISSING_FILL)
             elif is_not_assessed(typing.call):
                 cell.font = NOT_CONFIRMED_FONT
             if typing.note:
-                cell.comment = Comment(typing.note[:2000], "HYDRA-Win")
+                cell.comment = _note(app_advice(typing.note)[:2000])
     if not columns:
-        ws.cell(row=4, column=1,
+        ws.cell(row=row + 2, column=1,
                 value="No typing scheme applied to any assembly in this run.")
     ws.freeze_panes = ws.cell(row=3, column=first)
     _autosize(ws, maximum=28, skip_rows=2)
@@ -1415,19 +1484,21 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
     return max(0, row - 2)
 
 
-def _scheme_title(results: Sequence[SampleResult], scheme: str) -> str:
-    for result in results:
-        for typing in result.typing:
-            if typing.scheme == scheme:
-                return typing.heading
-    return typing_label(scheme)
+def _scheme_title(results: Sequence[SampleResult], organism: str, scheme: str) -> str:
+    titles = {typing.heading for result in results for typing in result.typing
+              if (typing.organism, typing.scheme) == (organism, scheme)}
+    if len(titles) == 1:
+        return titles.pop()
+    # A group C/G emm type has a heading of its own, which must not head the
+    # emm types of the other genomes.
+    return organisms.SCHEME_TITLES.get(scheme, typing_label(scheme))
 
 
 def matrix_data(results: Sequence[SampleResult], cats: Sequence[str]):
     """(columns, cells): columns are (drug class, gene); cells[sample][gene] = best hit.
 
-    AMR columns hold only the genes the Summary counts, under the same names;
-    the rest are on the AMR_to_check sheet.
+    The columns hold only the genes the Summary counts, under the same names;
+    the rest, of every category, are on the AMR_to_check sheet.
     """
     cells: dict[str, dict[str, Hit]] = {}
     classes: dict[str, str] = {}
@@ -1460,6 +1531,19 @@ def matrix_data(results: Sequence[SampleResult], cats: Sequence[str]):
     return [(cls, gene) for gene, cls in columns], cells
 
 
+def _fit_rotated(ws: Worksheet, row: int, first: int, texts: Sequence[str]) -> None:
+    """Make room for the rotated headings of *row*. They stay on the screen while the
+    sheet scrolls, so a very long one gets more lines instead of a taller row."""
+    points = [6.5 * len(text) + 10 for text in texts]
+    height = min(200, max([110, *points]))
+    ws.row_dimensions[row].height = height
+    for column, needed in enumerate(points, start=first):
+        ws.cell(row=row, column=column).alignment = Alignment(
+            text_rotation=90, horizontal="center", vertical="bottom", wrap_text=needed > height)
+        place = ws.column_dimensions[get_column_letter(column)]
+        place.width = max(place.width, 2.8 * math.ceil(needed / height))
+
+
 def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[str],
                  title: str) -> int:
     columns, cells = matrix_data(results, cats)
@@ -1472,15 +1556,13 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
         ws.cell(row=1, column=c, value=title if c == 1 else None).font = Font(bold=True)
     for offset, (cls, _gene) in enumerate(columns):
         cell = ws.cell(row=1, column=first + offset, value=cls or "-")
-        cell.alignment = Alignment(text_rotation=90, horizontal="center", vertical="bottom")
         cell.font = Font(bold=True, color="1F4E78")
         cell.fill = SECTION_FILL
     _write_header(ws, 2, lead + [gene for _cls, gene in columns])
     for offset in range(len(columns)):
-        ws.cell(row=2, column=first + offset).alignment = Alignment(
-            text_rotation=90, horizontal="center", vertical="bottom")
-    ws.row_dimensions[1].height = 110
-    ws.row_dimensions[2].height = 110
+        ws.column_dimensions[get_column_letter(first + offset)].width = 5.5
+    _fit_rotated(ws, 1, first, [cls or "-" for cls, _gene in columns])
+    _fit_rotated(ws, 2, first, [gene for _cls, gene in columns])
     mutation = MUTATION in cats
     for r, result in enumerate(results, start=3):
         per = cells.get(result.sample, {})
@@ -1511,18 +1593,17 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
     ws.column_dimensions["B"].width = 26
     ws.column_dimensions["C"].width = 8
     ws.column_dimensions["D"].width = 9
-    for offset in range(len(columns)):
-        ws.column_dimensions[get_column_letter(first + offset)].width = 5.5
     if not columns:
         ws.cell(row=3 + len(results), column=1,
-                value="No calls in this category for any assembly.").font = Font(italic=True)
+                value="No gene of this category is counted in any assembly. Any that were "
+                      "found but not counted are on AMR_to_check.").font = Font(italic=True)
     return len(columns)
 
 
 def mutation_matrix_data(results: Sequence[SampleResult]):
     """(columns, cells): one column per gene; cells[sample][gene] = that gene's calls."""
     cells: dict[str, dict[str, list[Hit]]] = {}
-    classes: dict[str, str] = {}
+    said: dict[str, dict[str, bool]] = {}  # gene -> resistance -> whether a call established it
     for result in results:
         per = cells.setdefault(result.sample, {})
         for hit in sort_hits(result.hits):
@@ -1532,8 +1613,12 @@ def mutation_matrix_data(results: Sequence[SampleResult]):
             detail = mutation_detail(hit)
             resistance = (detail.resistance if detail is not None and detail.resistance
                           else (hit.drug_class or "").lower())
-            classes.setdefault(gene, resistance)
+            texts = said.setdefault(gene, {})
+            texts[resistance] = texts.get(resistance, False) or not is_contig_end(hit)
             per.setdefault(gene, []).append(hit)
+    # "Loss of function not established" heads a gene only if that is all there is.
+    classes = {gene: "\n".join(sorted(text for text, established in texts.items() if text and (
+        established or not any(texts.values())))) for gene, texts in said.items()}
     columns = sorted(classes.items(), key=lambda kv: ((kv[1] or "~").upper(), kv[0].upper()))
     return [(resistance, gene) for gene, resistance in columns], cells
 
@@ -1564,7 +1649,8 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
         cell.font = Font(bold=True, color="1F4E78")
         cell.fill = SECTION_FILL
     _write_header(ws, 3, lead + [gene for _r, gene in columns])
-    ws.row_dimensions[2].height = 60
+    ws.row_dimensions[2].height = min(409, max(
+        60, 15 * max((_lines(resistance, 16) for resistance, _gene in columns), default=0)))
     for r, result in enumerate(results, start=4):
         per = cells.get(result.sample, {})
         n = sum(len(v) for v in per.values())
@@ -1582,12 +1668,13 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
             cell.value = _clean("; ".join(change_text(h) for h in hits))
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             colours = {type_colour(h) for h in hits}
-            cell.fill = _fill(DISRUPTION_COLOUR if DISRUPTION_COLOUR in colours
-                              else next(iter(colours)))
+            # The strongest finding: grey, "not assessed", only if there is nothing else.
+            cell.fill = _fill(next(colour for colour in (
+                DISRUPTION_COLOUR, MUTATION_COLOUR, DIVERGENT_COLOUR, CONTIG_END_COLOUR)
+                if colour in colours))
             if all(type_colour(h) == CONTIG_END_COLOUR for h in hits):
-                cell.font = Font(italic=True, color="595959")
-            cell.comment = Comment(_clean("\n".join(mutation_summary(h) for h in hits)),
-                                   "HYDRA-Win")
+                cell.font = NOT_CONFIRMED_FONT
+            cell.comment = _note(_clean("\n".join(mutation_summary(h) for h in hits)))
     last_col = max(len(lead), len(lead) + len(columns))
     ws.freeze_panes = ws.cell(row=4, column=first)
     ws.auto_filter.ref = f"A3:{get_column_letter(last_col)}{3 + len(results)}"
@@ -1609,9 +1696,8 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
     info = info or RunInfo()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Summary"
+    wb = _Book()
+    ws = wb.create_sheet("Summary")
     titles, rows = cumulative_summary_rows(results, info.missing_analyses)
     _write_header(ws, 1, titles)
     for r, values in enumerate(rows, start=2):
@@ -1643,8 +1729,12 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
             for result in results:
                 _, left_out, own = amr_rows(result)
                 labels.update(own)
+                for cat in (STRESS, VIRULENCE, PLASMID):  # the other matrices leave genes out too
+                    _, check, own = category_rows(result, cat)
+                    labels.update(own)
+                    left_out += check
                 rows_left += [(hit, (result.sample,)) for hit in left_out]
-            write_hit_table(wb.create_sheet("AMR_to_check"), rows_left,
+            write_hit_table(wb.create_sheet("AMR_to_check"), rows_left, with_category=True,
                             leading=(("Assembly", None),), labels=labels)
 
     write_typing_matrix(wb.create_sheet("Typing_matrix"), results)
@@ -1657,5 +1747,6 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
     write_hit_table(wb.create_sheet("All_hits"), long_rows,
                     leading=(("Assembly", None),), with_category=True,
                     with_mutation_summary=True, labels=labels)
+    _no_formulas(wb)
     wb.save(path)
     return path
