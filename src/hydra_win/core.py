@@ -1258,6 +1258,24 @@ def _unreadable_sketches(store: DatabaseStore) -> dict[str, str]:
                        "(the log says how to repair it)"}
 
 
+def _blast_input(path: Path, workdir: Path) -> Path:
+    """*path*, or a copy of it in *workdir* when makeblastdb cannot take the path.
+
+    It refuses a path with a space, and not every drive has the 8.3 short names winsafe
+    would use instead. The file's own name counts too: the engine unpacks a .gz under it.
+    """
+    if winsafe.is_safe(path.name) and winsafe.is_safe(winsafe.safe_path(str(path))):
+        return path
+    try:
+        validate_fasta(path)
+    except HydraError:
+        return path  # the engine refuses it too, and its message names the user's file
+    workdir.mkdir(parents=True, exist_ok=True)
+    copy = workdir / f"assembly{path.suffix}"
+    shutil.copyfile(path, copy)
+    return copy
+
+
 def _run_genome(pipeline: Pipeline, genome: Genome, shortest: int | None,
                 workdir: Path) -> SampleResult:
     """The engine's result for one genome.
@@ -1266,7 +1284,8 @@ def _run_genome(pipeline: Pipeline, genome: Genome, shortest: int | None,
     with a limit set, every step gets a copy without the shorter contigs.
     """
     if not shortest:
-        [result] = pipeline.run({genome.name: genome.path}, {}, workdir)
+        [result] = pipeline.run({genome.name: _blast_input(genome.path, workdir)}, {}, workdir)
+        result.inputs = [str(genome.path)]
         return result
     validate_fasta(genome.path)
     workdir.mkdir(parents=True, exist_ok=True)
