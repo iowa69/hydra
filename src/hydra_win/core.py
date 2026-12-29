@@ -361,7 +361,10 @@ MAX_THREADS = 256
 
 
 def parse_percent(text, label: str) -> float | None:
-    """'' / 'Automatic' -> None, otherwise a number from 0 to 100 (upstream's range)."""
+    """'' / 'Automatic' -> None, otherwise a number from 0 to 100 (upstream's range).
+
+    Above 0, up to and including 1, it is taken for a fraction (1 is 100%) and refused.
+    """
     if text is None:
         return None
     if isinstance(text, (int, float)):
@@ -377,9 +380,11 @@ def parse_percent(text, label: str) -> float | None:
                                 f"(got {str(text).strip()!r})") from None
     if math.isnan(value) or not 0.0 <= value <= 100.0:
         raise SettingsError(f"{label} must be between 0 and 100% (got {value:g})")
-    if 0.0 < value < 1.0:
+    if 0.0 < value <= 1.0:
+        percent = f"{100 * value:g}"
         raise SettingsError(f"{label} is a percentage: {value:g} would mean {value:g}%. "
-                            f"For {100 * value:g}%, enter {100 * value:g}")
+                            + (f"For {percent}%, enter {percent}" if float(percent) > 1.0
+                               else "Enter 0, or a number above 1 and up to 100"))
     return value
 
 
@@ -654,7 +659,7 @@ class Settings:
                            ("partial_coverage", "partial genes ≥ {:g}% coverage"),
                            ("mutation_identity", "mutations ≥ {:g}% identity"),
                            ("mutation_coverage", "mutations ≥ {:g}% coverage"),
-                           ("min_contig", "contigs ≥ {:g} bp")):
+                           ("min_contig", "contigs ≥ {} bp")):
             value = getattr(self, name)
             if value is not None:
                 out.append(text.format(value))
@@ -681,16 +686,35 @@ class Settings:
                            ("min_contig", "--min-contig-length")):
             value = getattr(self, name)
             if value is not None:
-                flags += [flag, f"{value:g}"]
+                # A length is an integer, which {:g} can write as 1e+06.
+                flags += [flag, str(value) if name == "min_contig" else f"{value:g}"]
         return flags
+
+    def moved(self, dbs: Sequence[str]) -> list[tuple[str, str, float, str]]:
+        """(database, kind, cut-off, source) where one of *dbs* keeps neither the value
+        for every database nor its Automatic default."""
+        out = []
+        for name in dbs:
+            if name not in NUCLEOTIDE:
+                continue
+            for kind in ("identity", "coverage"):
+                value, source = self.cutoff(name, kind)
+                if source in ("own", "counted"):
+                    out.append((name, kind, value, source))
+        return out
 
     def describe(self, dbs: Sequence[str] = databases.SCREEN) -> dict[str, str]:
         """Rows for the workbooks' Summary sheets: what was actually used."""
+        moved = self.moved(dbs)
+
         def threshold(value, kind):
+            but = ", ".join(f"{_short(name)} {own:g}%" for name, k, own, _ in moved if k == kind)
             if value is None:
-                return f"Automatic: {automatic_text(kind, dbs)}"
-            return (f"{value:g}% (set by user; applies to every nucleotide database, "
-                    f"replacing the database defaults)")
+                usual = [name for name in dbs if self.cutoff(name, kind)[1] == "automatic"]
+                return (f"Automatic: {automatic_text(kind, usual)}"
+                        + (f", except {but}" if but else ""))
+            return (f"{value:g}% (set by user; applies to every nucleotide database"
+                    + (f" except {but}" if but else "") + ", replacing the database defaults)")
 
         def one(name, automatic):
             value = getattr(self, name)
@@ -699,6 +723,7 @@ class Settings:
                    else f"{self.threads} (set by user)")
         flags = " ".join(self.cli_flags()) or "none (upstream defaults)"
         # Upstream has no flag for these, so the line above would mislead alone.
+        # A cut-off of 0 is a set value, and equals False.
         beyond = [text for name, text in (
             ("gene_identity", "counted-gene identity"),
             ("gene_coverage", "counted-gene coverage"),
@@ -706,8 +731,8 @@ class Settings:
             ("partial_coverage", "partial-gene coverage"),
             ("mutation_identity", "mutation identity"),
             ("mutation_coverage", "mutation coverage"),
-            ("per_database", "cut-offs of single databases")) if getattr(self, name)
-            not in (None, False, {})]
+            ("per_database", "cut-offs of single databases"))
+            if (value := getattr(self, name)) is not None and value is not False and value != {}]
         if beyond:
             flags += f" (upstream has no flag for: {', '.join(beyond)})"
         rows = {"Minimum identity (%)": threshold(self.min_identity, "identity"),
@@ -728,17 +753,11 @@ class Settings:
                     for n in ("mutation_identity", "mutation_coverage")),
                 "Shortest contig searched": ("Automatic: every contig" if self.min_contig is None
                                              else f"{self.min_contig} bp (set by user)")}
-        moved = []
-        for name in dbs:
-            if name not in NUCLEOTIDE:
-                continue
-            for kind in ("identity", "coverage"):
-                value, source = self.cutoff(name, kind)
-                if source in ("own", "counted"):
-                    why = "set by user" if source == "own" else "follows the counted-gene rule"
-                    moved.append(f"{_short(name)} {kind} {value:g}% ({why})")
         if moved:
-            rows["Cut-offs of single databases"] = "; ".join(moved)
+            why = {"own": "set by user", "counted": "follows the counted-gene rule"}
+            rows["Cut-offs of single databases"] = "; ".join(
+                f"{_short(name)} {kind} {value:g}% ({why[source]})"
+                for name, kind, value, source in moved)
         rows["Threads"] = threads
         rows["Equivalent upstream flags"] = flags
         return rows
@@ -915,16 +934,23 @@ def _run_info(store: DatabaseStore, used: Sequence[str], missing: Sequence[str],
                         for name in list(used) + [n for n in ("pubmlst", "lineage", "species", "sccmec")
                                                   if store.is_installed(n)])
     t = config.thresholds
+    moved = settings.moved(used)
     if settings.min_identity is None and settings.min_coverage is None:
         nucleotide = (f"nucleotide >= {t.min_identity:g}% identity / {t.min_coverage:g}% "
                       "coverage (per-database defaults apply)")
     else:
-        identity = (automatic_text("identity", used) if settings.min_identity is None
-                    else f"{t.min_identity:g}% (set by user)")
-        coverage = (automatic_text("coverage", used) if settings.min_coverage is None
-                    else f"{t.min_coverage:g}% (set by user)")
-        nucleotide = (f"nucleotide >= {identity} identity / {coverage} coverage; a value set "
-                      "by the user applies to every nucleotide database")
+        usual = {kind: [name for name in used if settings.cutoff(name, kind)[1] == "automatic"]
+                 for kind in ("identity", "coverage")}
+        identity = (automatic_text("identity", usual["identity"])
+                    if settings.min_identity is None else f"{t.min_identity:g}% (set by user)")
+        coverage = (automatic_text("coverage", usual["coverage"])
+                    if settings.min_coverage is None else f"{t.min_coverage:g}% (set by user)")
+        nucleotide = f"nucleotide >= {identity} identity / {coverage} coverage"
+        if not moved:
+            nucleotide += "; a value set by the user applies to every nucleotide database"
+    if moved:
+        nucleotide += ", except " + ", ".join(f"{_short(name)} {kind} {value:g}%"
+                                              for name, kind, value, _ in moved)
     thresholds = (f"{nucleotide}; protein: NCBI's curated identity cut-off for each gene "
                   f"family ({t.protein_min_identity:g}% where it sets none) / "
                   f"{t.protein_min_coverage:g}% coverage"
