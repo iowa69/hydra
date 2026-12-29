@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
 
 from hydra_amr import utils
 from hydra_amr.db.manager import DatabaseStore
+from hydra_amr.utils import HydraError
 from hydra_win import databases, netfetch, runtime, winsafe
 
 REPO = Path(__file__).resolve().parents[1]
@@ -81,7 +84,7 @@ def test_the_windows_downloader_does_not_outlive_the_program(tmp_path, end):
 def test_no_download_is_started_while_the_program_quits(tmp_path, monkeypatch):
     monkeypatch.setattr(netfetch, "_quitting", True)
     monkeypatch.setattr(netfetch.subprocess, "Popen", lambda *a, **k: pytest.fail("started"))
-    with pytest.raises(netfetch.HydraError, match="closing"):
+    with pytest.raises(HydraError, match="closing"):
         netfetch._via_windows("http://db.example/f", tmp_path / "f")
 
 
@@ -266,3 +269,124 @@ def test_a_lost_file_waits_for_another_copy_of_the_app(app, caplog, busy):
         assert not lost.exists() and "Another HYDRA-Win is using them" in caplog.text
     start_again()
     assert lost.exists()
+
+
+# ------------------------------------------------------- a disk too full for an upgrade
+#: What copytree() makes of a full disk on Linux, and on Windows; and a folder that
+#: could not even be created.
+FULL = (shutil.Error([("a", "b", "[Errno 28] No space left on device")]),
+        shutil.Error([("a", "b", "[WinError 112] Es steht nicht genug Speicherplatz auf dem "
+                                 "Datenträger zur Verfügung: 'b'")]),
+        OSError(errno.ENOSPC, "No space left on device"))
+
+
+def fills_up(monkeypatch, error: OSError, left: int = 0) -> list:
+    """The disk is full once *left* more folders were copied; it said it had room."""
+    real, copied = shutil.copytree, []
+
+    def copytree(source, target, *args, **kwargs):
+        copied.append(Path(source).name)
+        if len(copied) > left:
+            write(Path(target) / "half a file", "x")
+            raise error
+        return real(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.shutil, "copytree", copytree)
+    return copied
+
+
+def free_space(monkeypatch, free: int) -> None:
+    monkeypatch.setattr(runtime.shutil, "disk_usage",
+                        lambda _path: types.SimpleNamespace(free=free))
+
+
+def test_an_upgrade_without_room_starts_with_the_old_databases(app, monkeypatch, caplog):
+    bundled, home = app
+    make_db(home, "old", OLD)
+    make_db(bundled, "new", NEW)
+    before = read(home / "manifest.json")
+    with monkeypatch.context() as full:
+        free_space(full, 1_000_000)
+        copied = fills_up(full, FULL[0])
+        assert runtime.prepare().db_root == home
+        assert copied == []                                 # not filled up at every start
+    said = caplog.records[-1].getMessage()
+    assert "not all copied" in said and "start it again" in said
+    assert "needs 19.1MB of free space, and 976.6KB is free" in said
+    assert read(home / "manifest.json") == before
+    for path in FILES:
+        assert read(home / path).endswith(" old")
+    start_again()                                           # there is room now
+    for path in FILES:
+        assert read(home / path) == read(bundled / path)
+    assert DatabaseStore(home).installed()["ncbi"]["version"] == "new"
+
+
+@pytest.mark.parametrize("error", FULL)
+@pytest.mark.parametrize("left", [0, 2, 4])
+def test_a_disk_that_fills_up_meanwhile_leaves_every_database_whole(app, monkeypatch, caplog,
+                                                                    error, left):
+    bundled, home = app
+    make_db(home, "old", OLD)
+    make_db(bundled, "new", NEW)
+    with monkeypatch.context() as full:
+        fills_up(full, error, left)
+        runtime.prepare()
+    assert "the disk is too full" in caplog.text and not (home / ".seeding").exists()
+    for name, entry in DatabaseStore(home).installed().items():
+        parts = runtime._parts(bundled, entry)
+        for path in (path for part in parts for path in (home / part).rglob("*.*")):
+            assert read(path).split("\n")[0].endswith(f" {entry['version']}") or \
+                read(path) == entry["version"]
+    start_again()
+    for path in FILES:
+        assert read(home / path) == read(bundled / path)
+
+
+@pytest.mark.parametrize("home_has", ["nothing", "half a database", "one database less",
+                                      "no typing data"])
+def test_without_usable_databases_a_full_disk_stops_the_start(app, monkeypatch, home_has):
+    bundled, home = app
+    make_db(bundled, "new", NEW)
+    if home_has != "nothing":
+        make_db(home, "old", OLD)
+    if home_has == "half a database":
+        write(home / "nucl" / "ncbi" / "sequences.fna", ">1 old\nAC")
+    if home_has == "one database less":
+        shutil.rmtree(home / "mlst")
+    if home_has == "no typing data":
+        shutil.rmtree(home / "organisms" / "nmeningitidis")
+    with monkeypatch.context() as full:
+        free_space(full, 1_000_000)
+        fills_up(full, FULL[0])
+        with pytest.raises(HydraError, match="19.*MB of free space, and 976.6KB is free. Free "
+                                             "some disk space and start HYDRA-Win again"):
+            runtime.prepare()
+    runtime.prepare()
+    for path in FILES:
+        assert read(home / path) == read(bundled / path)
+
+
+def test_an_upgrade_needs_room_for_one_copy_beside_the_old_one(app):
+    bundled, home = app
+    make_db(home, "old", OLD)
+    make_db(bundled, "new", NEW)
+    for root in (home, bundled):                            # both versions: 8 MB and 4 MB
+        write(root / "nucl" / "ncbi" / "big", "x" * 8_000_000)
+        write(root / "mlst" / "big", "x" * 4_000_000)
+    needed = runtime._space_needed(bundled, DatabaseStore(home),
+                                   DatabaseStore(bundled).installed(), NEW)
+    assert 28_000_000 < needed < 28_200_000
+
+
+def test_a_disk_that_does_not_tell_its_free_space_is_tried(app, monkeypatch):
+    bundled, home = app
+    make_db(home, "old", OLD)
+    make_db(bundled, "new", NEW)
+
+    def unknown(_path):
+        raise OSError("not supported")
+
+    monkeypatch.setattr(runtime.shutil, "disk_usage", unknown)
+    runtime.prepare()
+    assert DatabaseStore(home).installed()["ncbi"]["version"] == "new"

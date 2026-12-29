@@ -22,9 +22,11 @@ Environment overrides, used by tests and CI:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -371,6 +373,63 @@ def _is_installing(db_root: Path) -> bool:
         return False
 
 
+def _disk_full(exc: OSError) -> bool:
+    """Whether the disk, or this account's share of it, is full. copytree() reports the
+    errors of single files as text; 39, 112 and 1295 are Windows' own numbers for it."""
+    return re.search(rf"\[(Errno ({errno.ENOSPC}|{errno.EDQUOT})|WinError (39|112|1295))\]",
+                     str(exc)) is not None
+
+
+def _free(path: Path) -> int:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:  # a disk that does not tell: copying shows whether there is enough
+        return sys.maxsize
+
+
+def _size(path: Path) -> int:
+    """Bytes a file or folder takes on a disk, which gives out 4 KB at a time."""
+    files = [path] if path.is_file() else [file for file in path.rglob("*") if file.is_file()]
+    return sum(-(-file.stat().st_size // 4096) * 4096 for file in files)
+
+
+def _space_needed(bundled: Path, home, in_zip: dict, built: str) -> int:
+    """The free space it takes to copy what is still to be copied. Each copy is made
+    before the one that it replaces is deleted."""
+    from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
+
+    from . import databases  # noqa: PLC0415
+
+    needed = taken = 0
+    for name, entry in in_zip.items():
+        if not _is_current(bundled, home, name, entry):
+            size = sum(_size(bundled / part) for part in _parts(bundled, entry))
+            needed = max(needed, taken + size)
+            taken += size - sum(_size(home.root / part) for part in _parts(bundled, entry))
+    for route in databases.ORGANISM_ROUTES:
+        source, target = (organisms.get(route.key).root(root / organisms.DB_SUBDIR)
+                          for root in (bundled, home.root))
+        date = _organism_date(home, route)
+        if source.is_dir() and not (date > built and target.is_dir()) and not (
+                date == built and _same_files(source, target)):
+            needed = max(needed, taken + _size(source))
+            taken += _size(source) - sum(_size(target / part.name) for part in source.iterdir()
+                                         if part.name not in route.download)
+    return needed + 20_000_000  # the manifest, the licences, and what a disk needs itself
+
+
+def _is_usable(home, in_zip: dict, organism_folders: list[Path]) -> bool:
+    """Whether the home has all that the zip has, if older, and whole: a run would try to
+    download what is missing, and find nothing with half a database."""
+    from . import databases  # noqa: PLC0415
+
+    entries = home.installed()
+    return (all((home.root / folder).is_dir() for folder in organism_folders)
+            and all(home.is_installed(name) and entries[name].get("path")
+                    and not databases._lacking(home.root, name, entries[name])
+                    for name in in_zip))
+
+
 def _seed(bundled: Path, db_root: Path) -> None:
     """Bring a home outside the application folder up to date with the zip.
 
@@ -380,11 +439,12 @@ def _seed(bundled: Path, db_root: Path) -> None:
     the zip's, those of the same date that lack some of its files (a file that was
     lost, or the copy of an earlier version, cut short), and those with a date that
     cannot be. What the zip does not carry stays, and so does a database downloaded
-    after the zip was built.
+    after the zip was built. When the disk is too full for the new databases, the
+    old ones are used, and the next start tries again.
     """
     from hydra_amr.db.manager import DatabaseStore  # noqa: PLC0415
     from hydra_amr.typing.organisms import registry as organisms  # noqa: PLC0415
-    from hydra_amr.utils import HydraError  # noqa: PLC0415
+    from hydra_amr.utils import HydraError, human_bytes  # noqa: PLC0415
 
     from . import databases  # noqa: PLC0415
 
@@ -466,6 +526,10 @@ def _seed(bundled: Path, db_root: Path) -> None:
                             ", ".join(wrong) or "typing data")
                 seeded = "" if _cannot_be(seeded, built) else seeded
                 _record(home, wrong, seeded=seeded)
+            if (_free(db_root) < _space_needed(bundled, home, in_zip, built)
+                    and _is_usable(home, in_zip, folders)):
+                # Found out by copying, it would fill the disk at every start.
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
             for name, entry in in_zip.items():
                 _seed_database(bundled, home, name, entry, work)
             for route in databases.ORGANISM_ROUTES:
@@ -478,6 +542,19 @@ def _seed(bundled: Path, db_root: Path) -> None:
             # copytree collects one (source, target, reason) per file.
             errors = exc.args[0] if isinstance(exc, shutil.Error) and exc.args else None
             reason = errors[0][-1] if isinstance(errors, list) and errors else exc
+            if _disk_full(exc):
+                shutil.rmtree(work, ignore_errors=True)  # it would count as space that is used
+                needed, free = _space_needed(bundled, home, in_zip, built), _free(db_root)
+                problem = (f"the databases of this version were not all copied to {db_root}: the "
+                           f"disk is too full. That needs {human_bytes(needed)} of free space"
+                           + (f", and {human_bytes(free)} is free" if free < needed else ""))
+                if _is_usable(home, in_zip, folders):
+                    LOG.warning("%s. HYDRA-Win works with the databases that were already there. "
+                                "Free some disk space and start it again to get the new ones",
+                                problem)
+                    return
+                raise HydraError(f"{problem}. Free some disk space and start HYDRA-Win "
+                                 "again") from exc
             raise HydraError(f"could not copy the databases to {db_root} ({reason}). Free some "
                              "disk space, close any other HYDRA-Win and start it again") from exc
         finally:
@@ -502,15 +579,18 @@ def _parts(bundled: Path, entry: dict) -> list[str]:
     return parts if entry["path"] in parts else []
 
 
+def _is_current(bundled: Path, home, name: str, entry: dict) -> bool:
+    if not home.is_installed(name):
+        return False
+    date, mine = entry.get("installed", ""), home.installed()[name].get("installed", "")
+    return mine > date or (mine == date and all(
+        _same_files(bundled / part, home.root / part) for part in _parts(bundled, entry)))
+
+
 def _seed_database(bundled: Path, home, name: str, entry: dict, work: Path) -> None:
     parts = _parts(bundled, entry)
-    if not parts:
+    if not parts or _is_current(bundled, home, name, entry):
         return
-    if home.is_installed(name):
-        date, mine = entry.get("installed", ""), home.installed()[name].get("installed", "")
-        if mine > date or (mine == date and all(
-                _same_files(bundled / part, home.root / part) for part in parts)):
-            return
     LOG.info("copying database %s", name)
     pairs = [(work / name / str(index), home.root / part) for index, part in enumerate(parts)]
     for part, (new, _target) in zip(parts, pairs):
