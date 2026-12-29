@@ -9,6 +9,7 @@ viewer, and the tests can check them.
 from __future__ import annotations
 
 import re
+import textwrap
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1023,6 +1024,15 @@ def typing_rows(result: SampleResult) -> list[list]:
     return rows
 
 
+#: The most lines a row can show: Excel's tallest row, 409.5 points, holds about 27.
+MAX_LINES = 25
+
+
+def _lines(text, width: int) -> int:
+    """How many lines *text* takes, wrapped in a column *width* characters wide."""
+    return sum(len(textwrap.wrap(line, width)) or 1 for line in str(text or "").split("\n"))
+
+
 def write_typing(ws: Worksheet, result: SampleResult) -> int:
     """The Typing sheet: every call, its evidence, and its caveats.
 
@@ -1050,8 +1060,7 @@ def write_typing(ws: Worksheet, result: SampleResult) -> int:
         for c, value in enumerate(values, start=1):
             cell = ws.cell(row=r, column=c, value=_clean(value))
             cell.border = CELL_BORDER
-            if c in (7, 8):
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
+            cell.alignment = Alignment(wrap_text=c in (7, 8), vertical="top")
             if undetermined and c == 4:
                 cell.fill = _fill(MISSING_FILL)
             elif not_assessed and c == 4:
@@ -1062,7 +1071,11 @@ def write_typing(ws: Worksheet, result: SampleResult) -> int:
     ws.auto_filter.ref = (f"A{header_row}:{get_column_letter(len(TYPING_COLUMNS))}"
                           f"{header_row + len(rows)}")
     _autosize(ws, maximum=60, skip_rows=header_row - 1)
-    ws.column_dimensions["G"].width = 60
+    # Wider only for evidence that would need a taller row than Excel has, such as
+    # the islands of a Salmonella: its end would be hidden.
+    ws.column_dimensions["G"].width = next(
+        (width for width in (60, 90, 120)
+         if all(_lines(values[6], width) <= MAX_LINES for values in rows)), 150)
     ws.column_dimensions["H"].width = 70
     return len(rows)
 

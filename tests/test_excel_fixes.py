@@ -179,3 +179,24 @@ def test_the_note_of_an_empty_typing_matrix_overwrites_no_genome(tmp_path):
     column = [c.value for c in ws["A"]]
     assert column[2:5] == ["PA1", "PA2", "PA3"]
     assert "No typing scheme applied to any assembly in this run." in column[5:]
+
+
+# ---- B89: evidence longer than Excel's tallest row -------------------------------
+def test_long_evidence_fits_in_a_row_excel_can_show(tmp_path):
+    result = _typed("SE1", "Salmonella enterica", "salmonella", serovar="Enteritidis",
+                    spi="SPI-1, SPI-2")
+    serovar, spi = result.typing
+    serovar.alleles = {"O": "9", "H1": "g,m"}
+    typing = _genome(tmp_path, result)["Typing"]
+    assert typing.column_dimensions["G"].width == 60
+    spi.alleles = {f"SPI-{n}": "complete: 100% of SPI-1_1_Salmonella-Typhimurium-LT2_NC_003197 at "
+                               "99.2% identity, NODE_1_length_478543_cov_38:102345-141234"
+                   for n in range(1, 16)}
+    spi.alleles.update({f"SGI{n}": "absent: no hit above 85% identity" for n in range(1, 6)})
+    spi.alleles["interpretation"] = "word " * 60
+    typing = _genome(tmp_path, result)["Typing"]
+    [row] = [r for r in typing.iter_rows(min_row=5) if r[3].value == "SPI-1, SPI-2"]
+    assert excel._lines(row[6].value, 60) > 40
+    assert excel._lines(row[6].value, int(typing.column_dimensions["G"].width)) <= 27
+    assert {cell.alignment.vertical for cell in row} == {"top"}      # beside its first line
+    assert row[6].alignment.wrap_text and not row[3].alignment.wrap_text
