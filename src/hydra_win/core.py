@@ -1122,18 +1122,31 @@ def _put_in_place(partial: Path, path: Path) -> None:
     os.replace(partial, path)
 
 
-def _save(path: Path, write, content, info: excel.RunInfo, **options) -> None:
+def _stamp(path: Path) -> int | None:
+    """When *path* was last written; None when it is not there."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _save(path: Path, write, content, info: excel.RunInfo, **options) -> int | None:
     """Save a workbook under a temporary name, then put it in place: a full disk or a
-    lost network share must not destroy the workbook that is there."""
+    lost network share must not destroy the workbook that is there.
+
+    Returns the :func:`_stamp` of the workbook it replaced.
+    """
     partial = _partial(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         write(content, partial, info, **options)
+        replaced = _stamp(path)
         _put_in_place(partial, path)
         for old in path.parent.glob("~*.part"):  # left by runs that were killed
             with contextlib.suppress(OSError):
                 if time.time() - old.stat().st_mtime > 86400:
                     old.unlink()
+        return replaced
     except BaseException as exc:
         # The failed writer still has the file open, and Windows deletes no open file.
         traceback.clear_frames(exc.__traceback__)
@@ -1355,6 +1368,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     workbook_errors: dict[str, str] = {}
     failed: dict[str, str] = {}
     genomes = _keep_reports(genomes, outdir)
+    before = {g.name: _stamp(_workbook_path(outdir, g.name)) for g in genomes}
     LOG.info("%d assembl%s: %s", len(genomes), "y" if len(genomes) == 1 else "ies",
              ", ".join(g.name for g in genomes))
     try:
@@ -1385,8 +1399,13 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                     # Again, in case the folder was deleted during the analysis.
                     if not _claim(outdir, genome.name, genome):
                         raise OSError("another assembly has its name in the results folder")
-                    _save(path, excel.write_genome_workbook, result, info,
-                          databases=databases.SCREEN)
+                    replaced = _save(path, excel.write_genome_workbook, result, info,
+                                     databases=databases.SCREEN)
+                    if replaced not in (None, before[genome.name]):
+                        LOG.warning("%s changed while this run was going on: another run probably "
+                                    "analysed the same file into this folder. The report there is "
+                                    "now this run's (%s). To keep both, give each run its own "
+                                    "results folder", path.name, settings.summary())
                     # A second window with the same file gives the name back if it is closed.
                     with contextlib.suppress(OSError):
                         _write_note(path.with_name(SOURCE_FILE), genome)

@@ -10,13 +10,16 @@ import logging
 import os
 
 import pytest
+from openpyxl import load_workbook
 
 import test_cli_inputs
+import test_run_reports
 from hydra_win import cli, core
 from test_cli_inputs import fasta
 
 restore_logging = test_cli_inputs.restore_logging  # a fixture that runs by itself
-engine = test_cli_inputs.engine                    # core.analyse without databases or BLAST+
+engine = test_cli_inputs.engine                    # cli.main without databases or BLAST+
+run = test_run_reports.run                         # core.analyse without them
 
 
 # --------------------------------------------- --log with HYDRA_WIN_HANG_DUMP set
@@ -118,3 +121,55 @@ def test_a_run_without_pipes_succeeds(engine, tmp_path, capsys):
     good = fasta(tmp_path / "good.fasta")
     assert cli.main(["--cli", str(good), "--out", str(tmp_path / "out")]) == 0
     assert "skip" not in "".join(capsys.readouterr())
+
+
+# ------------------------------------------- two runs of one file into one folder
+def identity_used(workbook) -> str:
+    rows = load_workbook(workbook)["Summary"].iter_rows(max_col=2, values_only=True)
+    return dict(rows)["Minimum identity (%)"].split("%")[0]
+
+
+def test_a_report_that_another_run_wrote_meanwhile_is_not_replaced_in_silence(
+        run, tmp_path, monkeypatch, caplog):
+    genome, book = fasta(tmp_path / "S1.fasta"), tmp_path / "out" / "S1" / "S1.xlsx"
+    analyse, second = core.Pipeline.run, []
+
+    def meanwhile(self, *args):
+        if not second:                                  # started later, finished first
+            second.append(None)
+            second[0], _ = run([genome], settings=core.Settings(min_identity=95))
+            assert identity_used(book) == "95" and "changed while" not in caplog.text
+        return analyse(self, *args)
+    monkeypatch.setattr(core.Pipeline, "run", meanwhile)
+    first, _ = run([genome], settings=core.Settings(min_identity=85))
+    assert first.workbooks == second[0].workbooks == {"S1": book} and not first.workbook_errors
+    assert identity_used(book) == "85"
+    said = [r for r in caplog.records if "changed while this run was going on" in r.getMessage()]
+    assert len(said) == 1 and said[0].levelno == logging.WARNING
+    assert said[0].getMessage().startswith("S1.xlsx ")
+    assert "identity 85%" in said[0].getMessage()       # whose report is there now
+    assert "own results folder" in (book.parents[1] / "hydra-win.log").read_text(encoding="utf-8")
+
+
+def test_one_run_after_the_other_replaces_its_own_report_without_a_warning(run, tmp_path, caplog):
+    genome, out = fasta(tmp_path / "S1.fasta"), tmp_path / "out"
+    for identity in (85, 95, 90):
+        result, _ = run([genome], settings=core.Settings(min_identity=identity))
+        assert result.workbooks == {"S1": out / "S1" / "S1.xlsx"}
+        assert identity_used(out / "S1" / "S1.xlsx") == str(identity)
+    assert sorted(path.name for path in out.iterdir()) == ["S1", "hydra-win.log"]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_a_report_deleted_during_the_run_is_written_again_without_a_warning(run, tmp_path,
+                                                                            monkeypatch, caplog):
+    genome, book = fasta(tmp_path / "S1.fasta"), tmp_path / "out" / "S1" / "S1.xlsx"
+    run([genome])
+    analyse = core.Pipeline.run
+
+    def deleted(self, *args):
+        book.unlink()
+        return analyse(self, *args)
+    monkeypatch.setattr(core.Pipeline, "run", deleted)
+    run([genome])
+    assert book.exists() and "changed while" not in caplog.text
