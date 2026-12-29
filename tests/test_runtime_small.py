@@ -91,12 +91,20 @@ def test_no_download_is_started_while_the_program_quits(tmp_path, monkeypatch):
 # --------------------------------------------- dates and files of the copied databases
 OLD, NEW, LATER = "2026-06-01 10:00:00", "2026-11-28 20:00:00", "2026-12-20 09:00:00"
 FUTURE = "2050-01-01 09:00:00"
-TODAY = time.mktime(time.strptime("2026-12-29 12:00:00", "%Y-%m-%d %H:%M:%S"))
+#: The release after NEW, and one that is built after today.
+MIDDLE, NEXT = "2027-04-01 10:00:00", "2027-02-01 10:00:00"
 #: One file of each kind of thing the zip carries: a gene database, both folders of the
 #: proteins, a folder in a folder, a module with a download beside it and one without.
 FILES = ("nucl/ncbi/meta.tsv", "mutation/dna/Escherichia.fna",
          "mlst/pubmlst/saureus/saureus.txt", "organisms/saureus/markers/markers.fna",
          "organisms/nmeningitidis/capsule/cps.fna")
+
+
+def moment(date: str) -> float:
+    return time.mktime(time.strptime(date, "%Y-%m-%d %H:%M:%S"))
+
+
+TODAY = moment("2026-12-29 12:00:00")
 
 
 def write(path: Path, text: str) -> None:
@@ -224,6 +232,10 @@ def test_a_module_downloaded_later_gets_only_the_sets_it_lacks(app, monkeypatch,
     assert_not_copied_again(monkeypatch)
 
 
+def set_clock(monkeypatch, date: str) -> None:
+    monkeypatch.setattr(runtime.time, "time", lambda: moment(date))
+
+
 @pytest.mark.parametrize("seeded", [True, False])
 def test_a_date_in_the_future_does_not_win_for_ever(app, monkeypatch, caplog, seeded):
     bundled, home = app
@@ -234,26 +246,137 @@ def test_a_date_in_the_future_does_not_win_for_ever(app, monkeypatch, caplog, se
     record(home, "typing-nmeningitidis", FUTURE, kind="organism", path="organisms/nmeningitidis")
     write(home / "nucl" / "card" / "sequences.fna", ">card")
     record(home, "card", FUTURE, kind="nucl", path="nucl/card")
+    before = DatabaseStore(home).installed()
+    dated = [path for path in FILES if "saureus/markers" not in path]   # has no date
+    # Nothing tells whether they are older than those of this version: they stay.
     start_again()
-    for path in FILES:
-        assert read(home / path) == read(bundled / path)
+    assert [read(home / path).split(" ", 1)[1] for path in dated] == ["of a wrong clock"] * 4
+    assert DatabaseStore(home).installed() == before
+    warnings = [entry.getMessage() for entry in caplog.records if entry.levelname == "WARNING"]
+    assert len(warnings) == 1 and "Check the date of this PC" in warnings[0]
+    assert "(typing-nmeningitidis, ncbi, protein, pubmlst)" in warnings[0]
+    assert_not_copied_again(monkeypatch)
+    # A version that was built before this day may have older ones, one built later has not.
+    for date, version in (("2026-12-15 10:00:00", "of a wrong clock"), (NEXT, "next")):
+        shutil.rmtree(bundled)
+        make_db(bundled, "next", date)
+        set_clock(monkeypatch, "2027-02-10 10:00:00")
+        start_again()
+        assert [read(home / path).split(" ", 1)[1] for path in dated] == [version] * 4
+        assert_not_copied_again(monkeypatch)
     entries = DatabaseStore(home).installed()
     assert entries["ncbi"] == DatabaseStore(bundled).installed()["ncbi"]
-    assert "date in the future" in caplog.text
     # The zip has no CARD: it stays as it is, date included.
     assert read(home / "nucl" / "card" / "sequences.fna") == ">card"
-    assert entries["card"]["installed"] == FUTURE
+    assert entries["card"] == before["card"]
+    # The replaced module is one of the zip from now on, also for the version after that.
+    shutil.rmtree(bundled)
+    make_db(bundled, "last", MIDDLE)
+    set_clock(monkeypatch, "2027-05-01 10:00:00")
+    start_again()
+    assert [read(home / path).split(" ", 1)[1] for path in FILES] == ["last"] * 5
+
+
+def small_db(root: Path, date: str) -> Path:
+    """A database and a module; their files say how old the data really is."""
+    shutil.rmtree(root, ignore_errors=True)
+    write(root / "nucl" / "ncbi" / "sequences.fna", date)
+    record(root, "ncbi", date, kind="nucl", path="nucl/ncbi")
+    write(root / "organisms" / "nmeningitidis" / "capsule" / "cps.fna", date)
+    return root
+
+
+def ages(home: Path) -> list[str]:
+    return [read(home / "nucl" / "ncbi" / "sequences.fna"),
+            read(home / "organisms" / "nmeningitidis" / "capsule" / "cps.fna")]
+
+
+#: What a PC's clock may say on 1 July 2028: an empty battery, months behind, right, ahead.
+RIGHT = "2028-07-01 12:00:00"
+CLOCKS = ("2020-01-01 00:00:00", "2026-11-29 09:00:00", "2027-02-01 09:00:00",
+          "2027-07-01 09:00:00", RIGHT, "2050-01-01 09:00:00")
+
+
+@pytest.mark.parametrize("by", ["download", "newer version"])
+@pytest.mark.parametrize("date", [LATER, "2027-03-01 10:00:00", "2027-11-01 10:00:00",
+                                  "2028-03-01 10:00:00"])
+def test_no_clock_makes_an_older_database_replace_a_newer_one(app, monkeypatch, date, by):
+    bundled, home = app
+    for first in CLOCKS:
+        for second in CLOCKS:
+            if by == "download" and date > "2028" and first in CLOCKS[1:3] and \
+                    second == CLOCKS[3]:
+                continue  # a year behind, and so for months: the same as a date that is wrong
+            shutil.rmtree(home, ignore_errors=True)
+            set_clock(monkeypatch, RIGHT)
+            small_db(bundled, date if by == "newer version" else NEW)
+            start_again()
+            if by == "download":
+                for path in ("nucl/ncbi/sequences.fna", "organisms/nmeningitidis/capsule/cps.fna"):
+                    write(home / path, date)
+                record(home, "ncbi", date)
+                record(home, "typing-nmeningitidis", date, path="organisms/nmeningitidis")
+            for clock, built in ((first, NEW), (first, NEW), (second, NEW), (second, MIDDLE),
+                                 (RIGHT, NEW), (RIGHT, MIDDLE)):
+                before = ages(home)
+                small_db(bundled, built)
+                set_clock(monkeypatch, clock)
+                start_again()
+                assert all(new >= old for new, old in zip(ages(home), before)), (first, second)
+            # The clock is right again, and nothing was delayed for longer than that.
+            assert ages(home) == [max(date, MIDDLE)] * 2, (first, second)
+
+
+def test_the_date_of_a_download_is_kept_while_the_clock_is_behind(app, monkeypatch):
+    bundled, home = app
+    make_db(bundled, "new", NEW)
+    runtime.prepare()
+    for name in ("ncbi", "card", "typing-saureus", "typing-nmeningitidis"):
+        record(home, name, "2028-06-01 10:00:00", path=f"nucl/{name}")
+    before = DatabaseStore(home).installed()
+    for _start in range(3):
+        start_again()
+        assert DatabaseStore(home).installed() == before
     assert_not_copied_again(monkeypatch)
 
 
-def test_a_clock_that_is_behind_makes_no_date_wrong(app, monkeypatch):
+def test_a_date_in_the_future_in_the_application_folder_is_copied_once(app, monkeypatch, caplog):
     bundled, home = app
     make_db(bundled, "new", NEW)
-    make_db(home, "later", LATER)
-    monkeypatch.setattr(runtime.time, "time", lambda: 0.0)      # its battery is empty
+    write(bundled / "nucl" / "card" / "sequences.fna", ">card")
+    record(bundled, "card", FUTURE, kind="nucl", path="nucl/card")
     runtime.prepare()
-    assert DatabaseStore(home).installed()["ncbi"]["version"] == "later"
-    assert read(home / "nucl" / "ncbi" / "meta.tsv") == "meta.tsv later"
+    assert DatabaseStore(home).is_installed("card")
+    assert_not_copied_again(monkeypatch)
+    assert "clock" not in caplog.text
+    # Nor does it replace the one that was downloaded here.
+    write(home / "nucl" / "card" / "sequences.fna", ">mine")
+    record(home, "card", LATER)
+    assert_not_copied_again(monkeypatch)
+    assert read(home / "nucl" / "card" / "sequences.fna") == ">mine"
+
+
+def test_a_date_in_the_future_does_not_stop_a_second_window(app, monkeypatch):
+    bundled, home = app
+    make_db(bundled, "new", NEW)
+    runtime.prepare()
+    record(home, "ncbi", FUTURE)
+    with runtime.using_databases(home):
+        assert start_again().db_root == home
+    assert_not_copied_again(monkeypatch)
+
+
+def test_a_date_that_cannot_be_noted_does_not_stop_the_start(app, monkeypatch):
+    bundled, home = app
+    make_db(bundled, "new", NEW)
+    runtime.prepare()
+    record(home, "ncbi", FUTURE)
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(DatabaseStore, "_save_manifest", refused)
+    assert start_again().db_root == home
 
 
 @pytest.mark.parametrize("busy", ["analysing", "downloading"])
