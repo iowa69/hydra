@@ -44,3 +44,12 @@ def test_nothing_sends_users_to_the_repository_that_was_merged_in():
              *(ROOT / ".github").rglob("*.yml")]
     assert [str(p.relative_to(ROOT)) for p in files
             if p.is_file() and old in p.read_text(encoding="utf-8")] == []
+
+
+def test_the_windows_button_points_at_the_release_page():
+    """The zip carries its version, so no fixed file name can be linked for ever;
+    the release page is what stays valid."""
+    for name in ("README.md", "docs/windows.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "releases/latest/download/HYDRA-Win" not in text, f"{name} links a fixed zip name"
+        assert "releases/latest" in text, f"{name} does not link the release page"

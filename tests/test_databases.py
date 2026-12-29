@@ -68,6 +68,21 @@ def test_import_from_a_folder_copied_from_another_pc(tmp_path):
     assert sorted(again) == ["card", "pubmlst"]
 
 
+def test_import_from_a_versioned_app_folder(tmp_path):
+    """From 1.5.1 the zip unzips to HYDRA-Win-v1.5.1, so a copy made on another PC
+    sits one folder deeper under a name that carries the version."""
+    other_pc = tmp_path / "USB stick" / "HYDRA-Win-v1.5.1"
+    _source_store(other_pc / "db")
+
+    imported, _ = databases.import_folder(DatabaseStore(tmp_path / "this pc" / "db"), other_pc)
+    assert sorted(imported) == ["card", "pubmlst"]
+
+    # ... and the folder above it, which is what people actually point at.
+    again, _ = databases.import_folder(DatabaseStore(tmp_path / "third" / "db"),
+                                       tmp_path / "USB stick")
+    assert sorted(again) == ["card", "pubmlst"]
+
+
 def test_import_refuses_a_folder_that_is_not_a_database(tmp_path):
     (tmp_path / "random").mkdir()
     imported, message = databases.import_folder(DatabaseStore(tmp_path / "db"),

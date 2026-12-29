@@ -2,7 +2,7 @@ One release for every platform: the Windows application and the `hydra` command 
 
 | For | File |
 |---|---|
-| **Windows** | `HYDRA-Win-windows-x64.zip`: unzip into a folder you can write to (not Program Files), double-click `HYDRA-Win.exe`. [Guide](https://github.com/iowa69/hydra/blob/v1.5.0/docs/windows.md) |
+| **Windows** | `HYDRA-Win-v1.5.1-windows-x64.zip`: unzip into a folder you can write to (not Program Files), double-click `HYDRA-Win.exe`. [Guide](https://github.com/iowa69/hydra/blob/v1.5.0/docs/windows.md) |
 | **Linux and macOS** | `hydra_amr-1.5.0-py3-none-any.whl`: the `hydra` command. [Install](https://github.com/iowa69/hydra/blob/v1.5.0/README.md#install) |
 | **Source** | `hydra_amr-1.5.0.tar.gz` |
 

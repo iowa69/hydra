@@ -54,18 +54,19 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "zip=HYDRA-Win-v$version-windows-x64.zip" >> "$GITHUB_OUTPUT"
+          echo "app=dist/HYDRA-Win-v$version" >> "$GITHUB_OUTPUT"
 
       - name: Build HYDRA-Win.exe (PyInstaller, one folder, windowed)
         run: python -m PyInstaller packaging/hydra-win.spec --noconfirm --clean
 
       - name: Bundle NCBI BLAST+
-        run: python tools/ci.py blast dist/HYDRA-Win
+        run: python tools/ci.py blast ${{ steps.version.outputs.app }}
 
       - name: Build the redistributable databases with the packaged exe
-        run: python tools/ci.py build-db dist/HYDRA-Win
+        run: python tools/ci.py build-db ${{ steps.version.outputs.app }}
 
       - name: Zip
-        run: python tools/ci.py package dist/HYDRA-Win "release/${{ steps.version.outputs.zip }}"
+        run: python tools/ci.py package "${{ steps.version.outputs.app }}" "release/${{ steps.version.outputs.zip }}"
 
       - name: Smoke test the packaged exe (first launch, --cli, --cumulative, custom thresholds)
         run: python tools/ci.py smoke "release/${{ steps.version.outputs.zip }}" "${{ runner.temp }}/smoke"
@@ -160,10 +161,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The zip's name carries no version, so the README button can link to
-          # releases/latest/download/HYDRA-Win-windows-x64.zip for ever. Its
-          # version was checked against the tag when it was built.
-          mv windows/*.zip release/HYDRA-Win-windows-x64.zip
+          # The zip and the folder inside it carry the version, so two downloads
+          # on one desktop are told apart. Nothing may link a fixed file name:
+          # README and docs/windows.md link the release page instead.
+          mv windows/*.zip release/
           version="${GITHUB_REF_NAME#v}"
           # Python shortens a beta's version in these names (1.5.0b0). It was
           # checked against the tag when they were built.

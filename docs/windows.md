@@ -5,11 +5,11 @@
 <p align="center"><b>Giovanni Lorenzin · IOWA-BioTech</b></p>
 
 <p align="center">
-  <a href="https://github.com/iowa69/hydra/releases/latest/download/HYDRA-Win-windows-x64.zip">
+  <a href="https://github.com/iowa69/hydra/releases/latest">
     <img src="https://img.shields.io/badge/%E2%AC%87%20Download%20HYDRA--Win%20for%20Windows-2ea44f?style=for-the-badge" alt="Download HYDRA-Win for Windows" height="56">
   </a>
   <br>
-  <sub>One zip, about 95 MB. Unzip, double-click <code>HYDRA-Win.exe</code>. No install.</sub>
+  <sub>One zip, about 95 MB, named for its version. Unzip, double-click <code>HYDRA-Win.exe</code>. No install.</sub>
 </p>
 
 HYDRA-Win analyses bacterial genome assemblies on an ordinary Windows PC. Give it one
@@ -29,7 +29,9 @@ After the first launch it works without internet.
 
 ## Start in three steps
 
-1. Click **Download** above. You get `HYDRA-Win-windows-x64.zip`.
+1. Click **Download** above and take the Windows zip. Its name carries the
+   version, such as `HYDRA-Win-v1.5.1-windows-x64.zip`, and it unzips to a
+   folder of the same name, so two versions never get mixed up.
 2. Unzip it into a folder you can write to, such as *Downloads* or *Desktop*. Not
    *Program Files*.
 3. Double-click `HYDRA-Win.exe`.

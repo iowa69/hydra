@@ -576,10 +576,14 @@ def record_outcome(store: DatabaseStore, name: str, reason: str | None) -> None:
 
 # ------------------------------------------------------- import from a folder
 def _candidate_roots(folder: Path) -> list[Path]:
-    """A database root inside *folder*: the folder itself, its db/ or HYDRA-Win/db."""
+    """A database root inside *folder*: the folder itself, its db/, or the db/ of an
+    unzipped app folder. 1.5.0 and earlier unzipped to ``HYDRA-Win``; from 1.5.1 the
+    folder carries the version, and a copy made on either still imports."""
     folder = Path(folder)
+    app_folders = sorted(folder.glob("HYDRA-Win-v*"))
     out = []
-    for root in (folder, folder / "db", folder / "HYDRA-Win" / "db"):
+    for root in (folder, folder / "db", folder / "HYDRA-Win" / "db",
+                 *(app / "db" for app in app_folders)):
         if (root / "manifest.json").exists():
             out.append(root)
     return out

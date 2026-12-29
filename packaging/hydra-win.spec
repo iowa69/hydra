@@ -1,5 +1,6 @@
 # PyInstaller spec for HYDRA-Win: one folder, windowed, UTF-8 mode.
 # Build from the repository root:  pyinstaller packaging/hydra-win.spec --noconfirm
+import re
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
@@ -7,6 +8,11 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 ROOT = Path(SPECPATH).resolve().parent
 SRC = ROOT / "src"
 ASSETS = SRC / "hydra_win" / "assets"
+# The unzipped folder carries the version, so two releases on one desktop are
+# told apart. HYDRA-Win.exe keeps its plain name: the guide tells people to
+# double-click it, and tools/ci.py finds it by that name.
+VERSION = re.search(r'__version__ = "([^"]+)"',
+                    (SRC / "hydra_win" / "__init__.py").read_text("utf-8"))[1]
 
 datas = [
     (str(SRC / "hydra_amr" / "data"), "hydra_amr/data"),
@@ -49,4 +55,4 @@ exe = EXE(
     disable_windowed_traceback=False,
     upx=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="HYDRA-Win", upx=False)
+coll = COLLECT(exe, a.binaries, a.datas, name=f"HYDRA-Win-v{VERSION}", upx=False)

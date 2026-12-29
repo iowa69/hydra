@@ -32,7 +32,7 @@ and every file there has the same version and the same analysis engine.
 
 | For | Download | How to start |
 |---|---|---|
-| **Windows**, a window with drag and drop, no installation | [**HYDRA-Win-windows-x64.zip**](https://github.com/iowa69/hydra/releases/latest/download/HYDRA-Win-windows-x64.zip) (about 100 MB) | Unzip, double-click `HYDRA-Win.exe`. [Windows guide](docs/windows.md) |
+| **Windows**, a window with drag and drop, no installation | [**the Windows zip**](https://github.com/iowa69/hydra/releases/latest), named for its version, e.g. `HYDRA-Win-v1.5.1-windows-x64.zip` (about 100 MB) | Unzip, double-click `HYDRA-Win.exe`. [Windows guide](docs/windows.md) |
 | **Linux and macOS**, the `hydra` command | [hydra_amr-1.5.0-py3-none-any.whl](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0-py3-none-any.whl) | [Install it with conda and pip](#install) |
 | **Source** | [hydra_amr-1.5.0.tar.gz](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0.tar.gz) | |
 
