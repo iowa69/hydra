@@ -1420,7 +1420,7 @@ def write_typing_matrix(ws: Worksheet, results: Sequence[SampleResult]) -> int:
             if typing.note:
                 cell.comment = Comment(typing.note[:2000], "HYDRA-Win")
     if not columns:
-        ws.cell(row=4, column=1,
+        ws.cell(row=row + 2, column=1,
                 value="No typing scheme applied to any assembly in this run.")
     ws.freeze_panes = ws.cell(row=3, column=first)
     _autosize(ws, maximum=28, skip_rows=2)

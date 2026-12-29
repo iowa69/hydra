@@ -170,3 +170,12 @@ def test_every_sheet_gives_the_same_reason_for_missing_typing(tmp_path, warning,
         assert spa.fill.fgColor.rgb.endswith(excel.MISSING_FILL)
     else:
         assert not spa.value and spa.fill.fill_type is None
+
+
+# ---- B94: the note of an empty Typing_matrix ------------------------------------
+def test_the_note_of_an_empty_typing_matrix_overwrites_no_genome(tmp_path):
+    results = [_untyped(name, "", "Pseudomonas aeruginosa") for name in ("PA1", "PA2", "PA3")]
+    ws = _cumulative(tmp_path, *results)["Typing_matrix"]
+    column = [c.value for c in ws["A"]]
+    assert column[2:5] == ["PA1", "PA2", "PA3"]
+    assert "No typing scheme applied to any assembly in this run." in column[5:]
