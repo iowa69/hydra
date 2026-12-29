@@ -419,3 +419,26 @@ def test_no_sheet_names_a_command_hydra_win_has_not_got(tmp_path):
     [note] = [c.comment.text for row in cumulative["Typing_matrix"].iter_rows() for c in row
               if c.comment]
     assert note.endswith(ADVICE)
+
+
+# ---- B170: long drug classes and replicon names above the matrices --------------------------------------
+def test_a_long_drug_class_is_shown_in_full(tmp_path):
+    result, plain = _result("g1"), _result("g2")
+    ws = _cumulative(tmp_path, plain)["AMR_matrix"]
+    assert ws.row_dimensions[1].height == ws.row_dimensions[2].height == 110       # as before
+    classes = {"erm(B)": "LINCOSAMIDE/MACROLIDE/STREPTOGRAMIN",
+               "cfr": "LINCOSAMIDE/OXAZOLIDINONE/PHENICOL/PLEUROMUTILIN/STREPTOGRAMIN"}
+    for start, (gene, drug_class) in enumerate(classes.items(), start=60):
+        result.hits.append(_hit("g1", "protein", gene, start=start * 1000, end=start * 1000 + 700,
+                                method="EXACTX", drug_class=drug_class))
+    ws = _cumulative(tmp_path, result, plain)["AMR_matrix"]
+    header = {c.value: c.column_letter for c in ws[2]}
+    height = ws.row_dimensions[1].height
+    assert 110 < height <= 200                       # a frozen row must leave room for the data
+    for gene, drug_class in classes.items():
+        cell = ws[f"{header[gene]}1"]
+        assert cell.value == drug_class and cell.alignment.text_rotation == 90
+        lines = -(-6.5 * len(drug_class) // height)
+        assert cell.alignment.wrap_text
+        assert ws.column_dimensions[header[gene]].width >= 2.7 * lines
+    assert ws.column_dimensions[header["blaSHV-11"]].width == 5.5

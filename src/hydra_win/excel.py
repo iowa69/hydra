@@ -8,6 +8,7 @@ viewer, and the tests can check them.
 
 from __future__ import annotations
 
+import math
 import re
 import textwrap
 from collections import OrderedDict
@@ -178,7 +179,7 @@ def _no_formulas(wb: Workbook) -> None:
 #: What the engine advises when typing data is missing: commands HYDRA-Win has not got.
 _ENGINE_ADVICE = re.compile(
     r"(?P<install>Install it with:\s+hydra db .*)"
-    r"|[Rr]un (?:the module's fetch\(\)(?: first)?|the \w+ fetch step|'hydra db [^']*')"
+    r"|(?:[Rr]e-)?[Rr]un (?:the module's fetch\(\)(?: first)?|the \w+ fetch step|'hydra db [^']*')"
     r"(?: or 'hydra db [^']*')?"
     r"|(?<=\()hydra db [^)]*(?=\))", re.DOTALL)
 APP_ADVICE = "open Databases… and use Retry download or Import from folder"
@@ -1538,6 +1539,19 @@ def matrix_data(results: Sequence[SampleResult], cats: Sequence[str]):
     return [(cls, gene) for gene, cls in columns], cells
 
 
+def _fit_rotated(ws: Worksheet, row: int, first: int, texts: Sequence[str]) -> None:
+    """Make room for the rotated headings of *row*. They stay on the screen while the
+    sheet scrolls, so a very long one gets more lines instead of a taller row."""
+    points = [6.5 * len(text) + 10 for text in texts]
+    height = min(200, max([110, *points]))
+    ws.row_dimensions[row].height = height
+    for column, needed in enumerate(points, start=first):
+        ws.cell(row=row, column=column).alignment = Alignment(
+            text_rotation=90, horizontal="center", vertical="bottom", wrap_text=needed > height)
+        place = ws.column_dimensions[get_column_letter(column)]
+        place.width = max(place.width, 2.8 * math.ceil(needed / height))
+
+
 def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[str],
                  title: str) -> int:
     columns, cells = matrix_data(results, cats)
@@ -1550,15 +1564,13 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
         ws.cell(row=1, column=c, value=title if c == 1 else None).font = Font(bold=True)
     for offset, (cls, _gene) in enumerate(columns):
         cell = ws.cell(row=1, column=first + offset, value=cls or "-")
-        cell.alignment = Alignment(text_rotation=90, horizontal="center", vertical="bottom")
         cell.font = Font(bold=True, color="1F4E78")
         cell.fill = SECTION_FILL
     _write_header(ws, 2, lead + [gene for _cls, gene in columns])
     for offset in range(len(columns)):
-        ws.cell(row=2, column=first + offset).alignment = Alignment(
-            text_rotation=90, horizontal="center", vertical="bottom")
-    ws.row_dimensions[1].height = 110
-    ws.row_dimensions[2].height = 110
+        ws.column_dimensions[get_column_letter(first + offset)].width = 5.5
+    _fit_rotated(ws, 1, first, [cls or "-" for cls, _gene in columns])
+    _fit_rotated(ws, 2, first, [gene for _cls, gene in columns])
     mutation = MUTATION in cats
     for r, result in enumerate(results, start=3):
         per = cells.get(result.sample, {})
@@ -1589,8 +1601,6 @@ def write_matrix(ws: Worksheet, results: Sequence[SampleResult], cats: Sequence[
     ws.column_dimensions["B"].width = 26
     ws.column_dimensions["C"].width = 8
     ws.column_dimensions["D"].width = 9
-    for offset in range(len(columns)):
-        ws.column_dimensions[get_column_letter(first + offset)].width = 5.5
     if not columns:
         ws.cell(row=3 + len(results), column=1,
                 value="No gene of this category is counted in any assembly. Any that were "
