@@ -200,3 +200,20 @@ def test_long_evidence_fits_in_a_row_excel_can_show(tmp_path):
     assert excel._lines(row[6].value, int(typing.column_dimensions["G"].width)) <= 27
     assert {cell.alignment.vertical for cell in row} == {"top"}      # beside its first line
     assert row[6].alignment.wrap_text and not row[3].alignment.wrap_text
+
+
+# ---- B87: one call's identity and coverage, side by side --------------------------
+def test_the_pivots_identity_and_coverage_come_from_the_same_call(tmp_path):
+    result = _result("g", kpc=False)
+    place = dict(contig="contig_9", start=1, end=611, drug_class="AMINOGLYCOSIDE")
+    result.hits += [
+        _hit("g", "protein", "aadA1", coverage=76.89, method="PARTIALX", resolution="PARTIAL",
+             **place),
+        _hit("g", "ncbi", "aadA1", coverage=77.0, resolution="PARTIAL", primary=False, **place),
+        _hit("g", "megares", "AADA1", identity=99.35, coverage=90.5, primary=False, **place)]
+    ws = _genome(tmp_path, result)["Pivot"]
+    row = {r["Gene"]: r for r in _table(ws, header_row=5)}["aadA1"]
+    assert "99.3% identity, 90.5% coverage" in row["Confident call"]
+    assert (row["Best identity (%)"], row["Coverage (%)"]) == (99.35, 90.5)
+    for cell in ws[5]:
+        assert bool(cell.comment) == (cell.value in ("Best identity (%)", "Coverage (%)"))

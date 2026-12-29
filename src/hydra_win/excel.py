@@ -1189,6 +1189,10 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
         ws.cell(row=header_row, column=c).alignment = Alignment(
             horizontal="center", vertical="bottom", text_rotation=90)
     ws.row_dimensions[header_row].height = 80
+    for c in (len(titles) - 3, len(titles) - 2):
+        ws.cell(row=header_row, column=c).comment = Comment(
+            "Identity and coverage of one call: the most identical of those that cover enough "
+            "of the gene to be counted, or of all calls if none does.", "HYDRA-Win")
 
     row = header_row
     for locus in loci:
@@ -1236,7 +1240,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
         detail = mutation_detail(p) if cat == MUTATION else None
         if detail is not None and detail.location:
             where = f"{detail.location}; gene {where}"
-        values = (round(best.identity_pct, 2), round(p.coverage_pct, 2), len(best_by_db), where)
+        values = (round(best.identity_pct, 2), round(best.coverage_pct, 2), len(best_by_db), where)
         for offset, value in enumerate(values):
             cell = ws.cell(row=row, column=tail_col + offset, value=_clean(value))
             cell.border = CELL_BORDER
