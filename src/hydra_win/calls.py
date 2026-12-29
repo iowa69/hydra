@@ -36,6 +36,7 @@ from dataclasses import dataclass, field, replace
 from typing import Sequence
 
 from hydra_amr.config import Thresholds
+from hydra_amr.db.registry import DATABASES
 from hydra_amr.records import Hit
 
 #: The confident-call bar (percent). See the module docstring for where each
@@ -164,13 +165,14 @@ def is_reported(hits: Sequence[Hit], bar: Bar = AUTOMATIC) -> bool:
     return bar.other_catalogues or reported_by_amrfinderplus(hits)
 
 
-RULE_TEXT = (f"a gene counts as detected only if one database at its locus matches it at "
+AMR_RULE_TEXT = (
+             f"an AMR gene counts as detected only if one database at its locus matches it at "
              f">= {CONFIDENT_IDENTITY:g}% identity over >= {CONFIDENT_COVERAGE:g}% of the "
              "reference gene, complete (not cut by a contig end, no internal stop codon, not "
              "split by inserted sequence). In "
              "the AMRFinderPlus protein search the identity is instead the curated cut-off "
              "NCBI sets for that gene family, where it sets one (98% for the aac(3) and dfrA "
-             "families, 85% for cfr), as AMRFinderPlus itself applies it. A gene is counted "
+             "families, 85% for cfr), as AMRFinderPlus itself applies it. It is counted "
              "only where the AMRFinderPlus protein search calls it too: a confident call "
              "that only other catalogues make (mostly chromosomal efflux pumps and "
              "regulators NCBI leaves out of AMRFinderPlus) is listed under 'other "
@@ -179,10 +181,30 @@ RULE_TEXT = (f"a gene counts as detected only if one database at its locus match
              "on this page: it is on the AMR_to_check sheet, and every hit stays on its sheet.")
 
 
+def _other_rules(bar: Bar) -> str:
+    """What stress genes, virulence genes and plasmids need, in words."""
+    def needs(cat: str, database: str = "") -> str:
+        own = tool_bar(cat, bar, database)
+        return f">= {own.identity:g}% identity over >= {own.coverage:g}% of the reference"
+
+    virulence = needs(VIRULENCE)
+    exceptions: dict[str, list[str]] = {}
+    for name in bar.searched:  # databases of resistance genes hold a few virulence genes too
+        if DATABASES[name].element_type in ("AMR", "VIRULENCE") \
+                and needs(VIRULENCE, name) != virulence:
+            exceptions.setdefault(needs(VIRULENCE, name), []).append(name)
+    virulence += "".join(f" ({', '.join(names)}: {figures})"
+                         for figures, names in exceptions.items())
+    return (" Stress genes are counted by the same rule; those left out are on the AMR_to_check "
+            f"sheet. Virulence genes need {virulence}, plasmid replicons "
+            f"{needs(PLASMID, 'plasmidfinder')}, whichever database calls them, complete or "
+            "not, but not cut by a contig end, split or with an internal stop codon.")
+
+
 def rule_text(bar: Bar = AUTOMATIC) -> str:
     """The counting rule in words, for the workbooks."""
-    if replace(bar, searched={}) == AUTOMATIC:  # the search has its own rows on the Summary
-        return RULE_TEXT
+    if replace(bar, searched={}) == AUTOMATIC:  # a search cut-off changes no AMR gene's rule
+        return AMR_RULE_TEXT + _other_rules(bar)
     identity = (f">= {bar.identity:g}% identity (set by user, replacing NCBI's cut-off for "
                 "each gene family)" if bar.identity is not None else
                 f"the identity NCBI curates for its gene family, or >= {CONFIDENT_IDENTITY:g}% "
@@ -194,12 +216,15 @@ def rule_text(bar: Bar = AUTOMATIC) -> str:
            "AMRFinderPlus protein search calls too)" if bar.other_catalogues else
            "and only where the AMRFinderPlus protein search calls it too; the others are "
            "listed under 'other catalogues only'")
-    return (f"NOT the Automatic rule. A gene counts as detected if one database at its locus "
+    return (f"NOT the Automatic rule. An AMR gene counts as detected if one database at its locus "
             f"matches it at {identity}, over {coverage}, not cut by a contig end, with no "
             f"internal stop codon and not split by inserted sequence, {who}. Every other hit is "
             "listed under 'to check' with the reason"
             + ("" if bar.other_catalogues else ", or, if only other catalogues make it, on the "
-               "AMR_to_check sheet alone") + ". Every hit is on All_hits.")
+               "AMR_to_check sheet alone") + ". Every hit is on All_hits." + _other_rules(bar))
+
+
+RULE_TEXT = rule_text()
 
 
 @dataclass(frozen=True)

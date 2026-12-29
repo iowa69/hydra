@@ -87,7 +87,8 @@ def test_the_rule_text_knows_a_typed_90_from_automatic():
     assert ">= 90% of the reference gene (set by user)" in calls.rule_text(
         core.Settings(gene_coverage=90.0).bar())
     # The search cut-offs do not change what a resistance gene needs.
-    assert calls.rule_text(core.Settings(min_identity=85.0).bar()) == calls.RULE_TEXT
+    assert calls.rule_text(core.Settings(min_identity=85.0).bar()).startswith(
+        calls.AMR_RULE_TEXT)
 
 
 # ---- B121, B95: one typing column per organism --------------------------------
@@ -369,7 +370,7 @@ def test_the_rule_says_where_a_weak_hit_of_another_catalogue_is(tmp_path):
     assert not any("blaNDM-1" in summary[f"{title} (names)"] for title in lists)
     for settings in (core.Settings(), core.Settings(gene_identity=95.0)):
         assert "AMR_to_check sheet" in calls.rule_text(settings.bar())
-    assert "AMR_to_check" not in calls.rule_text(core.Settings(count_other=True).bar())
+    assert "sheet alone" not in calls.rule_text(core.Settings(count_other=True).bar())
     row = {r["Gene"]: r for r in _table(wb["AMR_to_check"])}["blaNDM-1"]
     assert row["Confident call"] == (f"{calls.NOT_COUNTED}; 82% identity: a related gene, "
                                      "not necessarily this one")
@@ -642,3 +643,33 @@ def test_a_cutoff_for_one_database_changes_no_other_databases_calls(counted_for,
             for group in GROUPS:
                 if name[0] not in str(group):
                     assert changed[group] == before[group], (other, name, value, group)
+
+
+# ---- the counting rule states the figures of virulence genes and plasmids ------------------------------------
+@pytest.mark.parametrize("settings, virulence, plasmids", [
+    ({}, ">= 80% identity over >= 80% of the reference,", ">= 95% identity over >= 60%"),
+    (dict(per_database={"vfdb": (98.0, None)}),
+     ">= 80% identity over >= 80% of the reference (vfdb: >= 98% identity over >= 80% of the "
+     "reference),", ">= 95% identity over >= 60%"),
+    (dict(per_database={"plasmidfinder": (80.0, 70.0)}),
+     ">= 80% identity over >= 80% of the reference,", ">= 80% identity over >= 70%"),
+    (dict(min_identity=85.0), ">= 80% identity over >= 80% of the reference (ncbi, card, "
+     "resfinder, argannot, megares, vfdb, ecoli_vf: >= 85% identity over >= 80% of the "
+     "reference),", ">= 85% identity over >= 60%"),
+    (dict(gene_identity=97.0, gene_coverage=75.0),
+     ">= 97% identity over >= 75% of the reference,", ">= 97% identity over >= 60%")])
+def test_the_rule_states_what_virulence_genes_and_plasmids_need(tmp_path, settings, virulence,
+                                                                plasmids):
+    settings = core.Settings(**settings)
+    result = _result("g")
+    result.hydra_win_bar = settings.bar()
+    said = _summary(_genome(tmp_path, result))["Confident call"]
+    assert said == calls.rule_text(settings.bar())
+    assert f"Virulence genes need {virulence} plasmid replicons {plasmids} of the reference," \
+        in said
+    assert "an AMR gene counts" in said or "An AMR gene counts" in said
+
+
+def test_the_figures_of_the_rule_come_from_the_table(monkeypatch):
+    monkeypatch.setitem(calls.TOOL_BARS, excel.PLASMID, (71.0, 62.0, "x"))
+    assert "plasmid replicons >= 71% identity over >= 62%" in calls.rule_text()
