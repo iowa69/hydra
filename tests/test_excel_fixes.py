@@ -520,3 +520,125 @@ def test_the_pivots_best_call_is_one_its_category_would_count(tmp_path):
     assert best() == (99, 85)
     result.hydra_win_bar = core.Settings(per_database={"vfdb": (None, 90.0)}).bar()
     assert best() == (88, 95)
+
+
+# ---- what counts, over many combinations of database, identity, coverage and setting -----------------------
+#: (database, element type, the family's own cut-off) -> (identity, coverage) from which
+#: Automatic counts a call that no other database makes. Written out, not read from the code.
+AUTOMATIC = {
+    ("protein", "AMR", None): (90, 90), ("protein", "AMR", 85.0): (85, 90),
+    ("protein", "AMR", 98.0): (98, 90), ("ncbi", "AMR", None): (101, 101),
+    ("protein", "STRESS", None): (90, 90), ("megares", "STRESS", None): (101, 101),
+    # The protein search itself reports nothing below 90%, or the family's own cut-off.
+    ("protein", "VIRULENCE", None): (90, 80), ("protein", "VIRULENCE", 85.0): (85, 80),
+    ("vfdb", "VIRULENCE", None): (80, 80),
+    ("ecoli_vf", "VIRULENCE", None): (80, 80), ("ncbi", "VIRULENCE", None): (80, 80),
+    ("plasmidfinder", "PLASMID", None): (95, 60)}
+GRID = [(identity, coverage) for identity in (75.0, 82.0, 88.0, 92.0, 96.0, 99.0)
+        for coverage in (55.0, 65.0, 75.0, 85.0, 95.0)]
+
+
+def _counted_places(settings, groups):
+    """{group: the places counted}, for hits of each group at every place of the grid.
+
+    A group is one (database, element type, own cut-off), or two that call the same
+    loci, the second always at 92% identity over 85%. As in a run, a hit below the
+    search cut-off is not there at all."""
+    thresholds = settings.thresholds()
+    out = {}
+    for group in groups:
+        calls_ = group if isinstance(group[0], tuple) else (group,)
+        hits = []
+        for i, place in enumerate(GRID):
+            locus = []
+            for (database, element_type, own), (identity, coverage) in zip(calls_,
+                                                                          (place, (92.0, 85.0))):
+                needed = ((min(own or 90.0, settings.gene_identity or 100.0),
+                           settings.resolved("partial_coverage")) if database == "protein" else
+                          (settings.cutoff(database, "identity")[0],
+                           settings.cutoff(database, "coverage")[0]))
+                if identity < needed[0] or coverage < needed[1]:
+                    continue
+                hit = _hit("g", database, "gene", start=1, end=900, contig=str(i),
+                           identity=identity, coverage=coverage, element_type=element_type,
+                           method="BLASTX" if database == "protein" else "BLASTN",
+                           primary=not locus, resolution="COMPLETE" if
+                           coverage >= thresholds.partial_coverage else "PARTIAL")
+                hit.rule_identity = own
+                locus.append(hit)
+            hits += locus
+        result = SampleResult(sample="g", hits=hits)
+        result.hydra_win_bar = settings.bar()
+        cat = {"AMR": excel.AMR, "STRESS": excel.STRESS, "VIRULENCE": excel.VIRULENCE,
+               "PLASMID": excel.PLASMID}[calls_[0][1]]
+        rows = excel.amr_rows(result) if cat == excel.AMR else excel.category_rows(result, cat)
+        out[group] = {GRID[int(hit.sequence)] for hit in rows[0]}
+    return out
+
+
+def test_automatic_counts_what_the_table_says():
+    assert _counted_places(core.Settings(), AUTOMATIC) == {
+        group: {place for place in GRID if place[0] >= identity and place[1] >= coverage}
+        for group, (identity, coverage) in AUTOMATIC.items()}
+
+
+FIELDS = ("min_identity", "min_coverage", "gene_identity", "gene_coverage",
+          *((name, kind) for name in ("vfdb", "ecoli_vf", "plasmidfinder") for kind in (0, 1)))
+VALUES = (58.0, 72.0, 84.0, 90.0, 97.0)
+GROUPS = [group for group in AUTOMATIC if group[2] is None] + [
+    (("vfdb", "VIRULENCE", None), ("ecoli_vf", "VIRULENCE", None)),
+    (("ecoli_vf", "VIRULENCE", None), ("protein", "VIRULENCE", None))]
+
+
+def _settings(chosen):
+    plain, own = {}, {}
+    for name, value in chosen.items():
+        if isinstance(name, tuple):
+            own.setdefault(name[0], [None, None])[name[1]] = value
+        else:
+            plain[name] = value
+    return core.Settings(per_database={db: tuple(pair) for db, pair in own.items()}, **plain)
+
+
+@pytest.fixture(scope="module")
+def counted_for():
+    known = {}
+
+    def counted(chosen):
+        key = frozenset(chosen.items())
+        if key not in known:
+            known[key] = _counted_places(_settings(chosen), GROUPS)
+        return known[key]
+    return counted
+
+
+#: Nothing else set, or one other setting.
+OTHERS = [{}, *({name: value} for name in FIELDS for value in (72.0, 90.0, 97.0))]
+
+
+@pytest.mark.parametrize("name", FIELDS, ids=str)
+def test_lowering_a_setting_never_removes_a_call(counted_for, name):
+    for other in OTHERS:
+        if name in other:
+            continue
+        steps = [counted_for({**other, name: value}) for value in VALUES]
+        for value, lower, higher in zip(VALUES, steps, steps[1:]):
+            for group in GROUPS:
+                assert higher[group] <= lower[group], (other, name, value, group)
+        # Automatic is at least 60% coverage and 80% identity in every search, and 90% in the
+        # counting rule: a value below that counts whatever Automatic counts.
+        loosest = steps[0 if name == "min_coverage" or name[1] == 1 else 1]
+        for group in GROUPS:
+            assert counted_for(other)[group] <= loosest[group], (other, name, group)
+            if str(name).startswith("gene_"):
+                assert counted_for(other)[group] <= steps[2][group], (other, name, group)
+
+
+@pytest.mark.parametrize("name", [name for name in FIELDS if isinstance(name, tuple)], ids=str)
+def test_a_cutoff_for_one_database_changes_no_other_databases_calls(counted_for, name):
+    for other in OTHERS:
+        for value in VALUES:
+            changed, before = counted_for({**other, name: value}), counted_for(other)
+            for group in GROUPS:
+                if name[0] not in str(group):
+                    assert changed[group] == before[group], (other, name, value, group)

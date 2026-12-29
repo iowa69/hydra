@@ -109,8 +109,8 @@ def tool_bar(cat: str, bar: Bar, database: str = "") -> Bar:
     Automatic is meant to match what each catalogue's own tool would say. A
     value the user sets is theirs: a search cut-off replaces the tool's figure for
     the database it was set for, and the counting rule replaces both in every
-    category. Only a counted-gene coverage below the usual 90%, set to count more,
-    never raises the figure of a category that asks for less.
+    category. Only a counted-gene identity or coverage below the usual 90%, set to
+    count more, never raises the figure of a category that asks for less.
     """
     if cat not in TOOL_BARS:
         return bar
@@ -120,7 +120,8 @@ def tool_bar(cat: str, bar: Bar, database: str = "") -> Bar:
         identity, source = own_identity, "user"
     if own_coverage is not None:
         coverage = own_coverage
-    if bar.identity is not None:
+    if bar.identity is not None and (bar.identity >= CONFIDENT_IDENTITY
+                                     or bar.identity < identity):
         identity, source = bar.identity, "user"
     if ((bar.coverage_set or bar.coverage != CONFIDENT_COVERAGE)
             and (bar.coverage >= CONFIDENT_COVERAGE or bar.coverage < coverage)):
