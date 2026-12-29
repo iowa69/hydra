@@ -1653,7 +1653,7 @@ def write_mutation_matrix(ws: Worksheet, results: Sequence[SampleResult], title:
                 DISRUPTION_COLOUR, MUTATION_COLOUR, DIVERGENT_COLOUR, CONTIG_END_COLOUR)
                 if colour in colours))
             if all(type_colour(h) == CONTIG_END_COLOUR for h in hits):
-                cell.font = Font(italic=True, color="595959")
+                cell.font = NOT_CONFIRMED_FONT
             cell.comment = _note(_clean("\n".join(mutation_summary(h) for h in hits)))
     last_col = max(len(lead), len(lead) + len(columns))
     ws.freeze_panes = ws.cell(row=4, column=first)

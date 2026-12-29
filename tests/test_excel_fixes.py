@@ -347,3 +347,13 @@ def test_a_real_change_decides_the_colour_of_a_matrix_cell(tmp_path):
                               _mutation("g", "ompK36", "D135DGD", "x", call_type=stronger))
             cell = _cumulative(tmp_path, result)["Mutations_matrix"]["E4"]
             assert cell.fill.fgColor.rgb.endswith(colour), (weaker, stronger)
+
+
+# ---- B99: struck through, as the legend of the sheet says ----------------------------------------
+def test_a_contig_end_cell_of_the_mutation_matrix_is_struck_through(tmp_path):
+    result = _mutated("g", _mutation("g", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end"),
+                      _mutation("g", "gyrA", "S83I", "quinolone resistance"))
+    ws = _cumulative(tmp_path, result)["Mutations_matrix"]
+    cells = {ws.cell(row=3, column=c).value: ws.cell(row=4, column=c) for c in (5, 6)}
+    assert "grey and struck through" in ws["A2"].value
+    assert cells["mgrB"].font.strike and not cells["gyrA"].font.strike
