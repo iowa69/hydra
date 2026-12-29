@@ -1397,6 +1397,87 @@ def mlst_locus_title(scheme: str, locus: str, schemes: int) -> str:
     return locus if schemes < 2 else f"{scheme}: {locus}"
 
 
+#: Excel's own maximum column count. A run with more genes than will fit gets no
+#: gene block at all rather than a truncated one, because a matrix silently cut
+#: off at column 16,384 reads as "the rest of the genes were absent".
+SUMMARY_COLUMN_LIMIT = 16384
+#: Room kept for the Summary's own columns (identity, MLST loci, typing schemes,
+#: scores, counts, flags, QC). Generous on purpose: a run can hold many schemes.
+SUMMARY_LEAD_ALLOWANCE = 400
+#: The categories that get gene columns, in the order they appear. The Summary
+#: reports only what was found, so a column is a positive call in some genome.
+SUMMARY_CATEGORIES = (AMR, STRESS, MUTATION, VIRULENCE, PLASMID)
+#: The Summary's last columns, after the gene block. Named so the writer can find
+#: where the gene block starts without counting the columns before it.
+SUMMARY_TAIL = ("Contigs", "Total length (bp)", "N50 (bp)", "GC (%)",
+                "Warnings", "Input file")
+GENE_BLOCK_NOTE = ("Omitted: too many genes in this run for one Summary row. "
+                   "Every gene is still on the matrix sheets.")
+
+
+def summary_gene_columns(results: Sequence[SampleResult]) -> list[tuple[str, str, str]]:
+    """Every gene that gets a Summary column, as ``(category, drug class, gene)``.
+
+    The same gene can appear twice: ``acrB`` is an AMR call in one catalogue and a
+    virulence call in another, and the two are different findings about the same
+    locus, so each keeps its own column under its own category.
+
+    Empty when the run holds more genes than one row can carry -- see
+    :data:`SUMMARY_COLUMN_LIMIT`.
+    """
+    out: list[tuple[str, str, str]] = []
+    for cat in SUMMARY_CATEGORIES:
+        columns = (mutation_matrix_data(results)[0] if cat == MUTATION
+                   else matrix_data(results, (cat,))[0])
+        out += [(cat, cls, gene) for cls, gene in columns]
+    return [] if len(out) > SUMMARY_COLUMN_LIMIT - SUMMARY_LEAD_ALLOWANCE else out
+
+
+def summary_gene_first_column(titles: Sequence[str], genes: Sequence) -> int:
+    """The 1-based column the Summary's gene block starts at."""
+    return len(titles) - len(SUMMARY_TAIL) - len(genes) + 1
+
+
+def summary_gene_cells(results: Sequence[SampleResult]
+                       ) -> dict[str, dict[tuple[str, str], list[Hit]]]:
+    """``cells[sample][category, gene]`` -- the calls behind each Summary gene cell.
+
+    A mutation cell can rest on several changes of one gene (gyrA S83L and D87N),
+    so every cell holds a list.
+    """
+    out: dict[str, dict[tuple[str, str], list[Hit]]] = {}
+    for cat in SUMMARY_CATEGORIES:
+        cells = (mutation_matrix_data(results)[1] if cat == MUTATION
+                 else matrix_data(results, (cat,))[1])
+        for sample, per in cells.items():
+            into = out.setdefault(sample, {})
+            for gene, found in per.items():
+                into[cat, gene] = list(found) if isinstance(found, list) else [found]
+    return out
+
+
+def summary_gene_value(cat: str, hits: Sequence[Hit]):
+    """What one Summary gene cell holds.
+
+    A mutation cell states the change, as the Mutations_matrix does: the identity
+    of a point call says nothing a reader can use, and "S83L" says everything.
+    Every other cell holds the identity of the call, as the matrix sheets do.
+    """
+    if cat == MUTATION:
+        return "; ".join(change_text(hit) for hit in sorted(hits, key=_residue_number))
+    return round(hits[0].identity_pct, 1)
+
+
+def summary_gene_fill(cat: str, hits: Sequence[Hit]) -> str:
+    """The colour of one Summary gene cell, by the same rule as the matrix sheets."""
+    if cat != MUTATION:
+        return identity_colour(hits[0].identity_pct)
+    colours = {type_colour(hit) for hit in hits}
+    return next(colour for colour in (DISRUPTION_COLOUR, MUTATION_COLOUR,
+                                      DIVERGENT_COLOUR, CONTIG_END_COLOUR)
+                if colour in colours)
+
+
 def cumulative_summary_rows(results: Sequence[SampleResult],
                             missing: dict | None = None) -> tuple[list[str], list[list]]:
     typing_schemes: list[tuple[str, str]] = []
@@ -1406,16 +1487,17 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
                 typing_schemes.append((typing.organism, typing.scheme))
     loci = mlst_locus_columns(results)
     schemes_in_run = len({scheme for scheme, _ in loci})
+    genes = summary_gene_columns(results)
+    cells = summary_gene_cells(results)
     titles = (["Assembly", "Species", "Species confidence", "MLST scheme", "ST"]
               + [mlst_locus_title(scheme, locus, schemes_in_run) for scheme, locus in loci]
               + ["Organism typing (headline)"]
               + [_scheme_column(results, *key) for key in typing_schemes]
               + list(SCORE_LABELS.values())
               + [COUNT_LABELS[c] + " (n)" for c in COUNT_LABELS] + ["AMR drug classes (n)"]
-              + ["AMR genes", TO_CHECK_TITLE, OTHER_TITLE, COUNT_LABELS[STRESS],
-                 "Point mutations / disruptions", "Virulence genes",
-                 "Plasmid replicons", "Contigs", "Total length (bp)", "N50 (bp)", "GC (%)",
-                 "Warnings", "Input file"])
+              + [TO_CHECK_TITLE, OTHER_TITLE]
+              + [gene for _cat, _cls, gene in genes]
+              + list(SUMMARY_TAIL))
     rows = []
     for result in results:
         typing = {(t.organism, t.scheme): t for t in result.typing}
@@ -1432,13 +1514,14 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
                 t.call if t.lineage in ("-", "", None) else f"{t.call} ({t.lineage})"))
         row += [_yes_no(result.scores.get(key, "")) for key in SCORE_LABELS]
         row += [counts[c] for c in COUNT_LABELS] + [len(amr_classes(result))]
-        row += [", ".join(primary_genes(result, AMR)),
-                "; ".join(amr_to_check(result)),
-                ", ".join(other_catalogue_genes(result)),
-                ", ".join(primary_genes(result, STRESS)),
-                "; ".join(mutation_lines(result)),
-                ", ".join(primary_genes(result, VIRULENCE)),
-                ", ".join(primary_genes(result, PLASMID))]
+        # The two columns that are not plain gene lists stay: they carry a reason
+        # for each gene, which a matrix cell cannot.
+        row += ["; ".join(amr_to_check(result)),
+                ", ".join(other_catalogue_genes(result))]
+        found = cells.get(result.sample, {})
+        for cat, _cls, gene in genes:
+            hits = found.get((cat, gene))
+            row.append(summary_gene_value(cat, hits) if hits else "")
         row += [result.qc.get("contigs"), result.qc.get("total_length"), result.qc.get("n50"),
                 result.qc.get("gc_percent"), "; ".join(map(app_advice, result.warnings)),
                 input_text(result)]
@@ -1763,9 +1846,41 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
     ws.freeze_panes = "B2"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(titles))}{len(rows) + 1}"
     _autosize(ws, maximum=60)
+    # The gene block: a narrow rotated column each, the header filled in its
+    # category's colour and noting the drug class, so the grouping survives
+    # without a second header row that would move every other reader's row 1.
+    genes = summary_gene_columns(results)
+    cells = summary_gene_cells(results)
+    if genes:
+        first = summary_gene_first_column(titles, genes)
+        for offset, (cat, cls, gene) in enumerate(genes):
+            cell = ws.cell(row=1, column=first + offset)
+            cell.fill = _fill(CATEGORY_COLOURS[cat])
+            cell.font = Font(bold=True, color="1F4E78")
+            cell.comment = Comment(_clean(f"{cat} | {cls or '-'} | {gene}"), "HYDRA-Win")
+            ws.column_dimensions[get_column_letter(first + offset)].width = 5.5
+        _fit_rotated(ws, 1, first, [gene for _cat, _cls, gene in genes])
+        for r, result in enumerate(results, start=2):
+            found = cells.get(result.sample, {})
+            for offset, (cat, _cls, gene) in enumerate(genes):
+                hits = found.get((cat, gene))
+                if not hits:
+                    continue
+                cell = ws.cell(row=r, column=first + offset)
+                if cat != MUTATION:
+                    cell.number_format = "0.0"
+                cell.alignment = Alignment(horizontal="center", vertical="center",
+                                           wrap_text=cat == MUTATION)
+                cell.fill = _fill(summary_gene_fill(cat, hits))
+                if all(is_contig_end(hit) for hit in hits):
+                    cell.font = NOT_CONFIRMED_FONT
+                elif weak_font(hits[0]) is not None:
+                    cell.font = weak_font(hits[0])
     note_row = len(rows) + 3
     run_rows = [(f"NOT PERFORMED ({name} not installed)", impact)
                 for name, impact in info.missing_analyses.items()]
+    if not genes and any(result.hits for result in results):
+        run_rows += [("Genes", GENE_BLOCK_NOTE)]
     run_rows += [("HYDRA-Win", info.app_version), ("Analysis engine", info.upstream),
                  ("Date", info.date), ("Databases", info.databases)]
     run_rows += list(info.settings.items())

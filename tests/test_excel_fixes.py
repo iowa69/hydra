@@ -331,11 +331,16 @@ def test_stress_genes_are_not_among_the_amr_genes(tmp_path):
     result = _result("g1")
     result.hits.append(_hit("g1", "protein", "merA", start=80000, end=81600, method="EXACTX",
                             element_type="STRESS", drug_class="MERCURY"))
-    row = _table(_cumulative(tmp_path, result, _result("g2"))["Summary"])[0]
-    assert row["AMR genes (n)"] == 2 and row["AMR genes"] == "blaSHV-11, blaKPC-2"
-    assert row["Stress genes (biocide/metal/heat)"] == "merA"
-    assert row["Stress genes (biocide/metal/heat) (n)"] == 1
-    assert row["Point mutations / disruptions"].startswith("gyrA_S83I")
+    sheet = _cumulative(tmp_path, result, _result("g2"))["Summary"]
+    row = _table(sheet)[0]
+    assert row["AMR genes (n)"] == 2 and row["Stress genes (biocide/metal/heat) (n)"] == 1
+    assert row["merA"] == 100.0 and row["blaKPC-2"] == 100.0
+    # Each gene column says which category it belongs to, so merA cannot be read
+    # as one of the two AMR genes.
+    header = {cell.value: cell for cell in sheet[1]}
+    assert header["merA"].comment.text.startswith("Stress")
+    assert header["blaKPC-2"].comment.text.startswith("AMR")
+    assert row["gyrA"].startswith("S83I")
 
 
 # ---- B100: the colour of a cell with several kinds of call ------------------------------------

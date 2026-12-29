@@ -193,7 +193,8 @@ def test_cumulative_workbook(tmp_path):
     mutations = _table(wb["Mutations_matrix"], header_row=3)
     assert all(r["gyrA"] == "S83I" for r in mutations)        # the change, not 99.8
     assert wb["Mutations_matrix"].cell(row=2, column=5).value == "quinolone resistance"
-    assert summary[0]["Point mutations / disruptions"] == "gyrA_S83I (quinolone resistance)"
+    assert summary[0]["gyrA"] == "S83I"          # the Summary matrix states the change too
+    assert "quinolone resistance" in {c.value: c for c in wb["Summary"][1]}["gyrA"].comment.text
     assert _table(wb["Virulence_matrix"], header_row=2)[0]["ybtS"] == 92.0
     assert _table(wb["Plasmids_matrix"], header_row=2)[1]["IncFIB(K)_1"] == 100.0
 

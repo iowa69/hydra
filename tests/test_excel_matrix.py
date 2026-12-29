@@ -90,3 +90,76 @@ def test_the_loci_of_one_scheme_keep_their_order():
     titles, _ = excel.cumulative_summary_rows([_usa300()])
     places = [titles.index(locus) for locus in SAUREUS]
     assert places == sorted(places)
+
+
+# ---------------------------------------------------------------- the gene matrix
+def _ec958_full():
+    return _ec958(genes=("blaCTX-M-15", "blaTEM-1"), virulence=("fimH", "acrB"))
+
+
+def _usa300_full():
+    return _usa300(genes=("mecA", "blaZ"), virulence=("lukS-PV",))
+
+
+def test_each_counted_gene_gets_a_column_holding_its_identity():
+    titles, rows = excel.cumulative_summary_rows([_ec958_full()])
+    assert rows[0][titles.index("blaCTX-M-15")] == 100.0
+
+
+def test_the_comma_separated_gene_cells_are_gone():
+    titles, _ = excel.cumulative_summary_rows([_ec958_full()])
+    for gone in ("AMR genes", "Virulence genes", "Plasmid replicons",
+                 "Point mutations / disruptions", "Stress genes (biocide/metal/heat)"):
+        assert gone not in titles
+
+
+def test_the_counts_stay():
+    titles, rows = excel.cumulative_summary_rows([_ec958_full()])
+    assert rows[0][titles.index("AMR genes (n)")] == 2
+    assert rows[0][titles.index("Virulence genes (n)")] == 2
+
+
+def test_virulence_genes_are_in_the_summary_too():
+    titles, rows = excel.cumulative_summary_rows([_ec958_full()])
+    assert rows[0][titles.index("fimH")] == 100.0
+
+
+def test_a_gene_absent_from_a_genome_is_blank():
+    titles, rows = excel.cumulative_summary_rows([_ec958_full(), _usa300_full()])
+    assert rows[1][titles.index("blaCTX-M-15")] == ""
+
+
+def test_one_gene_in_two_categories_gets_a_column_in_each():
+    """acrB is an AMR call in CARD and a virulence call in VFDB, in one genome."""
+    columns = excel.summary_gene_columns([_ec958_full()])
+    assert [(cat, gene) for cat, _cls, gene in columns if gene == "acrB"] \
+        == [("Virulence", "acrB")]
+    both = _ec958(genes=("acrB",), virulence=("acrB",))
+    columns = excel.summary_gene_columns([both])
+    assert [cat for cat, _cls, gene in columns if gene == "acrB"] == ["AMR", "Virulence"]
+
+
+def test_a_single_genome_run_still_writes_the_matrix(tmp_path):
+    path = excel.write_cumulative_workbook([_ec958_full()], tmp_path / "c.xlsx")
+    sheet = load_workbook(path)["Summary"]
+    assert sheet.max_row >= 2
+    assert "blaCTX-M-15" in [c.value for c in sheet[1]]
+
+
+def test_too_many_genes_drops_the_block_and_says_so(monkeypatch, tmp_path):
+    monkeypatch.setattr(excel, "SUMMARY_COLUMN_LIMIT", 10)
+    path = excel.write_cumulative_workbook([_ec958_full()], tmp_path / "c.xlsx")
+    book = load_workbook(path)
+    assert "blaCTX-M-15" not in [c.value for c in book["Summary"][1]]
+    text = " ".join(str(c.value) for row in book["Summary"].iter_rows() for c in row
+                    if c.value)
+    assert "too many genes" in text.lower()
+    # the matrix sheets still carry every gene
+    assert "blaCTX-M-15" in [c.value for c in book["AMR_matrix"][2]]
+
+
+def test_the_gene_headers_carry_their_category(tmp_path):
+    path = excel.write_cumulative_workbook([_ec958_full()], tmp_path / "c.xlsx")
+    sheet = load_workbook(path)["Summary"]
+    header = next(c for c in sheet[1] if c.value == "fimH")
+    assert "Virulence" in header.comment.text
