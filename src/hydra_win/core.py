@@ -867,9 +867,10 @@ def ensure_databases(progress: ProgressFn | None = None, offline: bool = False,
         # their MLST scheme, as before: worth a warning, never a failed run.
         LOG.warning("could not install the clinical species sketch: %s", exc)
     todo = databases.missing(store)
-    if todo:
-        reused = databases.adopt(store, todo, [r for r in runtime.legacy_db_roots()
-                                               if r != rt.db_root])
+    wanted = todo + [f"typing-{key}" for key in databases.organism_missing(store)]
+    if wanted:
+        reused = databases.adopt(store, wanted, [r for r in runtime.legacy_db_roots()
+                                                 if r != rt.db_root])
         todo = [name for name in todo if name not in reused]
     organism_todo = databases.organism_missing(store)
     if not todo and not organism_todo:
