@@ -86,7 +86,15 @@ def _arm_hang_dump(log_path: Path | None) -> None:
         return
     import faulthandler  # noqa: PLC0415
 
-    handle = open(Path(f"{log_path}.stacks.txt"), "w", encoding="utf-8")  # noqa: SIM115
+    stacks = Path(f"{log_path}.stacks.txt")
+    try:
+        handle = open(stacks, "w", encoding="utf-8")  # noqa: SIM115
+    except OSError as exc:
+        # Where the log cannot be written either, setup_logging has said so.
+        if any(isinstance(handler, logging.FileHandler) for handler in LOG.handlers):
+            LOG.warning("cannot write the file %s (%s); continuing without it", stacks,
+                        exc.strerror or exc)
+        return
     faulthandler.dump_traceback_later(float(seconds), repeat=True, file=handle)
 
 
@@ -291,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             settings = settings_from(args)
         except core.SettingsError as exc:
             parser.error(str(exc))
-        unreadable = core.scan_inputs(args.inputs).unreadable
+        intake = core.scan_inputs(args.inputs)
         result = core.analyse(args.inputs, args.out, cumulative=args.cumulative,
                               offline=args.offline, keep_temp=args.keep_temp,
                               settings=settings)
@@ -308,12 +316,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}\tFAILED: {error}")
         # In a folder, and never planned as a genome: a script must hear of it too.
         planned = {genome.path for genome in result.genomes}
-        unreadable = [path for path in unreadable if path not in planned]
+        unreadable = [path for path in intake.unreadable if path not in planned]
         for path in unreadable:
             print(f"{path}\tFAILED: it cannot be read")
+        for path in intake.special:
+            print(f"{path}\tFAILED: skipped, it is a pipe or a device, not a file")
         for name, impact in result.missing_analyses.items():
             print(f"NOT PERFORMED\t{name}: {impact}")
-        return 1 if (result.failed or result.workbook_errors or unreadable
+        return 1 if (result.failed or result.workbook_errors or unreadable or intake.special
                      or (result.cumulative_error and not too_few)) else 0
     except HydraError as exc:
         LOG.error("%s", exc)

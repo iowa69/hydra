@@ -93,6 +93,8 @@ class Intake:
     #: Named like a sequence file, or named explicitly, but the system will not
     #: say what it is: no permission, or a link Windows cannot follow.
     unreadable: list[Path] = field(default_factory=list)
+    #: Named pipes and devices. Never opened: that can wait for ever.
+    special: list[Path] = field(default_factory=list)
 
     def rejection_message(self) -> str:
         """One sentence (or two) about what was not added, or ''."""
@@ -120,6 +122,14 @@ class Intake:
                          f"({', '.join(p.name for p in self.unreadable[:3])}"
                          f"{', ...' if n > 3 else ''}). Check that you can open {them}, "
                          f"then add {them} again.")
+        n = len(self.special)
+        if n:
+            what = ("they are pipes or devices, not files. Save their output to files and add "
+                    "those" if n != 1 else
+                    "it is a pipe or a device, not a file. Save its output to a file and add that")
+            parts.append(f"{n} input{'s were' if n != 1 else ' was'} not added "
+                         f"({', '.join(p.name for p in self.special[:3])}"
+                         f"{', ...' if n > 3 else ''}): {what}.")
         return " ".join(parts)
 
 
@@ -168,6 +178,8 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
                 try:
                     if child.is_file():
                         add(bucket, child)
+                    elif os.path.exists(child):
+                        add(intake.special if bucket is intake.assemblies else bucket, child)
                 except OSError:  # one bad entry must not lose the rest of the folder
                     intake.unreadable.append(child)
         elif is_file:
@@ -177,6 +189,8 @@ def scan_inputs(paths: Iterable[Path | str]) -> Intake:
                 add(intake.fastq, path)
             else:
                 add(intake.other, path)
+        elif os.path.exists(path):
+            add(intake.fastq if is_fastq_name(path) else intake.special, path)
         else:
             intake.missing.append(path)
     return intake
@@ -196,6 +210,9 @@ def expand_inputs(paths: Iterable[Path | str]) -> list[Path]:
         LOG.warning("skipping %s: not a FASTA assembly (.fasta/.fa/.fna/.fas[.gz])", path.name)
     for path in intake.unreadable:
         LOG.warning("not analysing %s: it cannot be read", path)
+    for path in intake.special:
+        LOG.warning("skipping %s: it is a pipe or a device, not a file. Save its output to a file "
+                    "and analyse that", path)
     return intake.assemblies
 
 
@@ -1137,18 +1154,31 @@ def _put_in_place(partial: Path, path: Path) -> None:
     os.replace(partial, path)
 
 
-def _save(path: Path, write, content, info: excel.RunInfo, **options) -> None:
+def _stamp(path: Path) -> int | None:
+    """When *path* was last written; None when it is not there."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _save(path: Path, write, content, info: excel.RunInfo, **options) -> int | None:
     """Save a workbook under a temporary name, then put it in place: a full disk or a
-    lost network share must not destroy the workbook that is there."""
+    lost network share must not destroy the workbook that is there.
+
+    Returns the :func:`_stamp` of the workbook it replaced.
+    """
     partial = _partial(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         write(content, partial, info, **options)
+        replaced = _stamp(path)
         _put_in_place(partial, path)
         for old in path.parent.glob("~*.part"):  # left by runs that were killed
             with contextlib.suppress(OSError):
                 if time.time() - old.stat().st_mtime > 86400:
                     old.unlink()
+        return replaced
     except BaseException as exc:
         # The failed writer still has the file open, and Windows deletes no open file.
         traceback.clear_frames(exc.__traceback__)
@@ -1389,6 +1419,7 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
     workbook_errors: dict[str, str] = {}
     failed: dict[str, str] = {}
     genomes = _keep_reports(genomes, outdir)
+    before = {g.name: _stamp(_workbook_path(outdir, g.name)) for g in genomes}
     LOG.info("%d assembl%s: %s", len(genomes), "y" if len(genomes) == 1 else "ies",
              ", ".join(g.name for g in genomes))
     try:
@@ -1419,8 +1450,13 @@ def _analyse(rt, inputs, outdir: Path, cumulative: bool, settings: Settings, off
                     # Again, in case the folder was deleted during the analysis.
                     if not _claim(outdir, genome.name, genome):
                         raise OSError("another assembly has its name in the results folder")
-                    _save(path, excel.write_genome_workbook, result, info,
-                          databases=databases.SCREEN)
+                    replaced = _save(path, excel.write_genome_workbook, result, info,
+                                     databases=databases.SCREEN)
+                    if replaced not in (None, before[genome.name]):
+                        LOG.warning("%s changed while this run was going on: another run probably "
+                                    "analysed the same file into this folder. The report there is "
+                                    "now this run's (%s). To keep both, give each run its own "
+                                    "results folder", path.name, settings.summary())
                     # A second window with the same file gives the name back if it is closed.
                     with contextlib.suppress(OSError):
                         _write_note(path.with_name(SOURCE_FILE), genome)
