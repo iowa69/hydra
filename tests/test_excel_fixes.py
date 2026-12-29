@@ -442,3 +442,16 @@ def test_a_long_drug_class_is_shown_in_full(tmp_path):
         assert cell.alignment.wrap_text
         assert ws.column_dimensions[header[gene]].width >= 2.7 * lines
     assert ws.column_dimensions[header["blaSHV-11"]].width == 5.5
+
+
+# ---- B168: which folder an assembly came from ----------------------------------------------------------------
+def test_both_workbooks_give_the_full_path_of_each_assembly(tmp_path):
+    results = []
+    for name in ("S1", "S10"):
+        result = _result(name)
+        result.inputs = [str(tmp_path / name / "contigs.fasta")]
+        results.append(result)
+        assert _summary(_genome(tmp_path, result))["Input file"] == result.inputs[0]
+    rows = _table(_cumulative(tmp_path, *results)["Summary"])
+    assert {r["Assembly"]: r["Input file"] for r in rows} == {r.sample: r.inputs[0]
+                                                              for r in results}

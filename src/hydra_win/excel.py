@@ -854,6 +854,12 @@ def _section(ws: Worksheet, row: int, title: str) -> int:
     return row + 1
 
 
+def input_text(result: SampleResult) -> str:
+    """The full path of the assembly: many are called contigs.fasta, and only the folder
+    says which isolate one is."""
+    return "; ".join(str(Path(p).absolute()) for p in result.inputs)
+
+
 def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> None:
     ws.cell(row=1, column=1, value=f"HYDRA-Win report: {result.sample}").font = TITLE_FONT
     row = 3
@@ -864,7 +870,7 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
         row += 1
     row = _section(ws, row, "Identification")
     row = _kv(ws, row, "Assembly", result.sample)
-    row = _kv(ws, row, "Input file", "; ".join(Path(p).name for p in result.inputs))
+    row = _kv(ws, row, "Input file", input_text(result))
     sp = result.species
     row = _kv(ws, row, "Species", sp.name)
     row = _kv(ws, row, "Species confidence", sp.confidence)
@@ -1376,7 +1382,7 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
               + ["AMR genes", TO_CHECK_TITLE, OTHER_TITLE, COUNT_LABELS[STRESS],
                  "Point mutations / disruptions", "Virulence genes",
                  "Plasmid replicons", "Contigs", "Total length (bp)", "N50 (bp)", "GC (%)",
-                 "Warnings"])
+                 "Warnings", "Input file"])
     rows = []
     for result in results:
         typing = {(t.organism, t.scheme): t for t in result.typing}
@@ -1398,7 +1404,8 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
                 ", ".join(primary_genes(result, VIRULENCE)),
                 ", ".join(primary_genes(result, PLASMID))]
         row += [result.qc.get("contigs"), result.qc.get("total_length"), result.qc.get("n50"),
-                result.qc.get("gc_percent"), "; ".join(map(app_advice, result.warnings))]
+                result.qc.get("gc_percent"), "; ".join(map(app_advice, result.warnings)),
+                input_text(result)]
         rows.append([_clean(v) for v in row])
     return titles, rows
 
