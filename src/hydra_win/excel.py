@@ -153,17 +153,41 @@ def _fill(colour: str | None) -> PatternFill | None:
 
 
 _ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+#: Not characters at all, such as the undecodable part of a file name: a workbook
+#: that holds one is damaged.
+_NOT_TEXT = re.compile("[\ud800-\udfff\ufffe\uffff]")
 
 
 def _clean(value):
     """Excel refuses control characters; strip them from free text."""
     if isinstance(value, str):
-        return _ILLEGAL.sub("", value)
+        return _NOT_TEXT.sub("\ufffd", _ILLEGAL.sub("", value))
     return value
+
+
+class _Sheet(Worksheet):
+    """A sheet that cleans whatever is written to it."""
+
+    def cell(self, row, column, value=None):
+        return super().cell(row, column, _clean(value))
+
+
+class _Book(Workbook):
+    """A workbook, empty at first, of such sheets."""
+
+    def __init__(self):
+        super().__init__()
+        self.remove(self.active)
+
+    def create_sheet(self, title=None, index=None):
+        ws = super().create_sheet(title, index)
+        ws.__class__ = _Sheet  # openpyxl always makes its own kind
+        return ws
 
 
 def _note(text: str) -> Comment:
     """A cell note in a box as large as its text: Excel hides what does not fit."""
+    text = _clean(text)
     return Comment(text, "HYDRA-Win", width=320, height=20 + 16 * _lines(text, 48))
 
 
@@ -1276,9 +1300,8 @@ def write_genome_workbook(result: SampleResult, path: Path, info: RunInfo | None
     info = info or RunInfo()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Summary"
+    wb = _Book()
+    ws = wb.create_sheet("Summary")
     write_genome_summary(ws, result, info)
     ordered = sort_hits(result.hits)
     counted, left_out, labels = amr_rows(result)
@@ -1667,9 +1690,8 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
     info = info or RunInfo()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Summary"
+    wb = _Book()
+    ws = wb.create_sheet("Summary")
     titles, rows = cumulative_summary_rows(results, info.missing_analyses)
     _write_header(ws, 1, titles)
     for r, values in enumerate(rows, start=2):

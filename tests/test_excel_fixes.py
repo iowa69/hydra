@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import zipfile
+from xml.etree import ElementTree
 
 import pytest
 from openpyxl import load_workbook
@@ -673,3 +674,32 @@ def test_the_rule_states_what_virulence_genes_and_plasmids_need(tmp_path, settin
 def test_the_figures_of_the_rule_come_from_the_table(monkeypatch):
     monkeypatch.setitem(calls.TOOL_BARS, excel.PLASMID, (71.0, 62.0, "x"))
     assert "plasmid replicons >= 71% identity over >= 62%" in calls.rule_text()
+
+
+# ---- text that a workbook cannot hold -----------------------------------------------------------------------------
+@pytest.mark.parametrize("odd, shown", [
+    ("caf\udce9", "caf\ufffd"), ("a\ufffeb", "a\ufffdb"), ("a\x01\x0b\x1fb", "ab")],
+    ids=["undecodable", "noncharacter", "control"])
+def test_odd_text_anywhere_makes_a_sound_workbook(tmp_path, odd, shown):
+    result = _typed(odd, "Staphylococcus aureus", "saureus", spa=odd)
+    result.inputs = [f"/data/{odd}/contigs.fasta"]
+    result.species.evidence = result.mlst.note = result.typing[0].note = odd
+    result.mlst.scheme, result.mlst.sequence_type = odd, odd
+    result.warnings = [odd]
+    result.hits = [
+        _hit(odd, "protein", odd, start=1, end=900, contig=odd, method="EXACTX", drug_class=odd),
+        _hit(odd, "card", odd + "2", start=1, end=900, contig=odd, primary=False),
+        _hit(odd, "vfdb", odd, start=2000, end=2900, contig=odd, element_type="VIRULENCE"),
+        _mutation(odd, odd, odd, odd)]
+    info = excel.RunInfo(app_version=odd, date=odd, databases=odd, notes=odd,
+                         settings={odd: odd}, missing_analyses={odd: odd})
+    genome = tmp_path / "genome.xlsx"
+    excel.write_genome_workbook(result, genome, info, databases=("protein", "card"))
+    cumulative = tmp_path / "cumulative.xlsx"
+    excel.write_cumulative_workbook([result, _result("g2")], cumulative, info)
+    for path in (genome, cumulative):
+        with zipfile.ZipFile(path) as book:
+            for name in book.namelist():
+                ElementTree.fromstring(book.read(name))             # every part can be read
+    assert _summary(load_workbook(genome))["Input file"] == f"/data/{shown}/contigs.fasta"
+    assert _table(load_workbook(cumulative)["Summary"])[0]["Assembly"] == shown
