@@ -312,3 +312,13 @@ def test_the_box_of_a_note_is_as_large_as_its_text(tmp_path):
     assert "width:320px" in boxes and "height:79px" not in boxes
     short, long = excel._note("ncbi: blaKPC-2"), excel._note("word " * 60 + "\nend")
     assert short.height < 79 < 16 * 7 < long.height
+
+
+# ---- B91: the verdicts and the legend of the Pivot fit their cells ------------------------
+def test_the_pivots_verdicts_and_legend_fit(tmp_path):
+    ws = _genome(tmp_path, _result("g"))["Pivot"]
+    assert ws.column_dimensions["D"].width >= len(calls.NOT_COUNTED) + 2
+    assert all(ws.cell(row=r, column=4).alignment.wrap_text for r in range(6, ws.max_row + 1))
+    legend = {c.value: c for c in ws[3][3:] if c.value and "=" not in c.value}
+    assert set(legend) == {band for _, _, band in excel.IDENTITY_BANDS} | {"mutation"}
+    assert all(c.alignment.shrink_to_fit for c in legend.values())

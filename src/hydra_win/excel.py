@@ -1187,10 +1187,11 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
     for _floor, colour, band in IDENTITY_BANDS:
         cell = ws.cell(row=legend_row, column=col, value=band)
         cell.fill = _fill(colour)
-        cell.alignment = Alignment(horizontal="center")
+        cell.alignment = Alignment(horizontal="center", shrink_to_fit=True)
         col += 1
     cell = ws.cell(row=legend_row, column=col, value="mutation")
     cell.fill = _fill(MUTATION_COLOUR)
+    cell.alignment = Alignment(horizontal="center", shrink_to_fit=True)
     ws.cell(row=legend_row, column=col + 1, value="italic = partial coverage").font = PARTIAL_FONT
 
     header_row = 5
@@ -1222,6 +1223,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             cell = ws.cell(row=row, column=c, value=_clean(value))
             cell.fill = cat_fill
             cell.border = CELL_BORDER
+        cell.alignment = Alignment(wrap_text=True)  # the verdict, the last of them
         best_by_db: dict[str, Hit] = {}
         for call in locus.calls:
             current = best_by_db.get(call.database)
@@ -1274,7 +1276,7 @@ def write_pivot(ws: Worksheet, result: SampleResult, databases: Sequence[str]) -
             best_cell.font = tail_font
 
     ws.freeze_panes = ws.cell(row=header_row + 1, column=4)
-    ws.column_dimensions["D"].width = 34
+    ws.column_dimensions["D"].width = 54
     ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(titles))}{max(row, header_row)}"
     ws.column_dimensions["A"].width = 16
     ws.column_dimensions["B"].width = 28
