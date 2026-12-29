@@ -27,16 +27,14 @@
 
 ## Download
 
-Everything is on one page, **[Hydra 1.5.0beta](https://github.com/iowa69/hydra/releases/tag/v1.5.0beta)**,
-and every file there has the same version and the same analysis engine. It is a beta: the page
-lists the known issues. The last stable release is [1.4.0](https://github.com/iowa69/hydra/releases/tag/v1.4.0), the `hydra`
-command only. (Python's tools shorten `1.5.0beta` to `1.5.0b0` in the names of their files.)
+Everything is on one page, **[the latest release](https://github.com/iowa69/hydra/releases/latest)**,
+and every file there has the same version and the same analysis engine.
 
 | For | Download | How to start |
 |---|---|---|
-| **Windows**, a window with drag and drop, no installation | [**HYDRA-Win-windows-x64.zip**](https://github.com/iowa69/hydra/releases/download/v1.5.0beta/HYDRA-Win-windows-x64.zip) (about 100 MB) | Unzip, double-click `HYDRA-Win.exe`. [Windows guide](docs/windows.md) |
-| **Linux and macOS**, the `hydra` command | [hydra_amr-1.5.0b0-py3-none-any.whl](https://github.com/iowa69/hydra/releases/download/v1.5.0beta/hydra_amr-1.5.0b0-py3-none-any.whl) | [Install it with conda and pip](#install) |
-| **Source** | [hydra_amr-1.5.0b0.tar.gz](https://github.com/iowa69/hydra/releases/download/v1.5.0beta/hydra_amr-1.5.0b0.tar.gz) | |
+| **Windows**, a window with drag and drop, no installation | [**HYDRA-Win-windows-x64.zip**](https://github.com/iowa69/hydra/releases/latest/download/HYDRA-Win-windows-x64.zip) (about 100 MB) | Unzip, double-click `HYDRA-Win.exe`. [Windows guide](docs/windows.md) |
+| **Linux and macOS**, the `hydra` command | [hydra_amr-1.5.0-py3-none-any.whl](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0-py3-none-any.whl) | [Install it with conda and pip](#install) |
+| **Source** | [hydra_amr-1.5.0.tar.gz](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0.tar.gz) | |
 
 Windows analyses assemblies (FASTA) and writes Excel workbooks. The `hydra` command also
 analyses raw reads (FASTQ) and writes TSV, JSON, HTML and Excel.
@@ -95,7 +93,7 @@ The `hydra` command, for Linux and macOS. On Windows, use the [zip](#download).
 conda create -n hydra -c conda-forge -c bioconda \
     python=3.11 pip blast minimap2 samtools mash pysam pandas numpy scipy openpyxl
 conda activate hydra
-pip install https://github.com/iowa69/hydra/releases/download/v1.5.0beta/hydra_amr-1.5.0b0-py3-none-any.whl
+pip install https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0-py3-none-any.whl
 
 hydra db download     # genes, mutations, every PubMLST scheme, SCCmec, lineage, sketches
 hydra db check        # verify everything loads
