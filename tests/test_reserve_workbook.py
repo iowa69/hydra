@@ -81,3 +81,58 @@ def test_a_mutation_reaches_the_block_as_a_check(tmp_path):
                      hits=[mutation])
     assert _rows(_write(tmp_path, result)["Summary"])["Daptomycin"].startswith(
         "marker found, to confirm: mprF_L431F")
+
+
+# ---------------------------------------------------------------- the cumulative sheet
+import test_excel_matrix as matrix  # noqa: E402  (the genome fixtures live there)
+
+KLEB = {"gapA": "2", "infB": "1", "mdh": "1", "pgi": "1",
+        "phoE": "9", "rpoB": "4", "tonB": "12"}
+
+
+def _hs11286(**kw):
+    return matrix._genome("HS11286", "Klebsiella pneumoniae", "klebsiella", KLEB, "11",
+                          organism="Klebsiella_pneumoniae", **kw)
+
+
+def _proteus():
+    return matrix._genome("PM", "Proteus mirabilis", "-", {}, "-")
+
+
+def test_every_agent_has_a_column_and_fires_only_where_it_should():
+    titles, rows = excel.cumulative_summary_rows(
+        [matrix._usa300(genes=("mecA", "fosB")), _hs11286(genes=("blaKPC-2", "fosA"))])
+    assert rows[0][titles.index("Alert: MRSA")] == "mecA"
+    assert rows[0][titles.index("Alert: Fosfomycin (IV)")] == ""      # fosB is chromosomal
+    assert rows[1][titles.index("Alert: Fosfomycin (IV)")] == ""      # and so is bare fosA
+    assert rows[1][titles.index("Alert: Carbapenemase")] == "blaKPC-2"
+    assert rows[1][titles.index("Alert: MRSA")] == ""
+
+
+def test_a_not_assessed_cell_says_so_rather_than_being_blank():
+    titles, rows = excel.cumulative_summary_rows([_proteus()])
+    assert rows[0][titles.index("Alert: Cefiderocol")] == "not assessed"
+    assert rows[0][titles.index("Alert: Daptomycin")] == "genes only"
+    assert rows[0][titles.index("Alert: MRSA")] == ""
+
+
+def test_the_flag_columns_sit_left_of_the_genes():
+    titles, _ = excel.cumulative_summary_rows([_hs11286(genes=("blaKPC-2",))])
+    assert titles.index("Alert: Carbapenemase") < titles.index("blaKPC-2")
+
+
+def test_a_flag_cell_is_coloured_and_carries_its_reason(tmp_path):
+    path = excel.write_cumulative_workbook([matrix._usa300(genes=("mecA",))],
+                                           tmp_path / "c.xlsx")
+    sheet = load_workbook(path)["Summary"]
+    cell = sheet.cell(row=2, column=[c.value for c in sheet[1]].index("Alert: MRSA") + 1)
+    assert cell.fill.fgColor.rgb.endswith(excel.MISSING_FILL)
+    assert "methicillin" in cell.comment.text
+
+
+def test_a_not_assessed_cell_is_greyed_and_explains_itself(tmp_path):
+    path = excel.write_cumulative_workbook([_proteus()], tmp_path / "c.xlsx")
+    sheet = load_workbook(path)["Summary"]
+    cell = sheet.cell(row=2, column=[c.value for c in sheet[1]].index("Alert: Cefiderocol") + 1)
+    assert cell.font.color.rgb.endswith("808080")
+    assert "would not mean" in cell.comment.text

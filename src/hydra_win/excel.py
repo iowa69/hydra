@@ -859,6 +859,20 @@ def counted_hits(result: SampleResult) -> list[Hit]:
 #: own: the one it already uses for something missing, and the one for a call
 #: that needs a second look.
 FLAG_FILLS = {reserve.FLAG: MISSING_FILL, reserve.CHECK: CHECK_FILL}
+#: What a cumulative Summary flag cell holds when nothing fired. A state that is
+#: not a result reads as itself; a clear one reads as an empty cell.
+FLAG_TEXTS = {reserve.CLEAR: "", reserve.NOT_ASSESSED: reserve.NOT_ASSESSED,
+              reserve.GENES_ONLY: reserve.GENES_ONLY}
+
+
+def flag_column_title(agent: reserve.Agent) -> str:
+    """The cumulative Summary's title for one agent's column.
+
+    Prefixed, for two reasons: the 0-3 score beside it already has a column called
+    Carbapenemase, and fifteen rotated headings read as one block when they share
+    a word.
+    """
+    return f"Alert: {agent.name}"
 
 
 def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> None:
@@ -1433,6 +1447,12 @@ def summary_gene_columns(results: Sequence[SampleResult]) -> list[tuple[str, str
     return [] if len(out) > SUMMARY_COLUMN_LIMIT - SUMMARY_LEAD_ALLOWANCE else out
 
 
+def summary_flag_first_column(titles: Sequence[str], genes: Sequence) -> int:
+    """The 1-based column the Reserve flag block starts at: immediately left of
+    the genes, so what a reader must act on sits before what they may browse."""
+    return summary_gene_first_column(titles, genes) - len(reserve.AGENTS)
+
+
 def summary_gene_first_column(titles: Sequence[str], genes: Sequence) -> int:
     """The 1-based column the Summary's gene block starts at."""
     return len(titles) - len(SUMMARY_TAIL) - len(genes) + 1
@@ -1496,6 +1516,7 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
               + list(SCORE_LABELS.values())
               + [COUNT_LABELS[c] + " (n)" for c in COUNT_LABELS] + ["AMR drug classes (n)"]
               + [TO_CHECK_TITLE, OTHER_TITLE]
+              + [flag_column_title(agent) for agent in reserve.AGENTS]
               + [gene for _cat, _cls, gene in genes]
               + list(SUMMARY_TAIL))
     rows = []
@@ -1518,6 +1539,8 @@ def cumulative_summary_rows(results: Sequence[SampleResult],
         # for each gene, which a matrix cell cannot.
         row += ["; ".join(amr_to_check(result)),
                 ", ".join(other_catalogue_genes(result))]
+        row += [flag.determinant if flag.level in FLAG_FILLS else FLAG_TEXTS[flag.level]
+                for flag in reserve.flags(result, counted_hits(result))]
         found = cells.get(result.sample, {})
         for cat, _cls, gene in genes:
             hits = found.get((cat, gene))
@@ -1851,6 +1874,25 @@ def write_cumulative_workbook(results: Sequence[SampleResult], path: Path,
     # without a second header row that would move every other reader's row 1.
     genes = summary_gene_columns(results)
     cells = summary_gene_cells(results)
+    # The Reserve flags: colour and a sentence on every cell that is not a plain
+    # clear result, so nothing a reader must act on rests on a bare word.
+    flag_first = summary_flag_first_column(titles, genes)
+    for offset, agent in enumerate(reserve.AGENTS):
+        head = ws.cell(row=1, column=flag_first + offset)
+        head.comment = Comment(_clean(f"{agent.name} -- {agent.about}."), "HYDRA-Win")
+        ws.column_dimensions[get_column_letter(flag_first + offset)].width = 5.5
+    _fit_rotated(ws, 1, flag_first, [flag_column_title(a) for a in reserve.AGENTS])
+    for r, result in enumerate(results, start=2):
+        for offset, flag in enumerate(reserve.flags(result, counted_hits(result))):
+            if flag.level == reserve.CLEAR:
+                continue
+            cell = ws.cell(row=r, column=flag_first + offset)
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.comment = Comment(_clean(flag.why), "HYDRA-Win")
+            if flag.level in FLAG_FILLS:
+                cell.fill = _fill(FLAG_FILLS[flag.level])
+            else:
+                cell.font = REDUNDANT_FONT
     if genes:
         first = summary_gene_first_column(titles, genes)
         for offset, (cat, cls, gene) in enumerate(genes):

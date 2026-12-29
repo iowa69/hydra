@@ -112,8 +112,10 @@ def _mixed():
 def test_no_organisms_call_is_under_another_organisms_heading(tmp_path):
     wb = _cumulative(tmp_path, *_mixed())
     rows = {r["Assembly"]: r for r in _table(wb["Summary"])}
+    # "organism: scheme" columns only -- the Reserve alert block shares the shape.
     typed = {name: {title: value for title, value in row.items()
-                    if ": " in title and value} for name, row in rows.items()}
+                    if ": " in title and value and not title.startswith("Alert: ")}
+             for name, row in rows.items()}
     assert {name: sorted(v.values()) for name, v in typed.items()} == {
         "GBS1": ["III"], "HI1": ["103"], "NM1": ["11", "B"]}
     for name, organism in (("GBS1", "Streptococcus agalactiae"),

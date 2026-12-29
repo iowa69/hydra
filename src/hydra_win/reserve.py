@@ -50,6 +50,10 @@ FLAG = "flag"
 CHECK = "check"
 #: Nothing found, and the evidence for this agent does apply to this species.
 CLEAR = "clear"
+#: The acquired genes were looked for and not found, but the agent also rests on
+#: point mutations and the catalogue holds none for this species. "Clear" would
+#: claim more than was tested.
+GENES_ONLY = "genes only"
 #: The evidence for this agent was never applied to this species, so "nothing
 #: found" would be an assertion we cannot make. See :func:`flags`.
 NOT_ASSESSED = "not assessed"
@@ -293,11 +297,18 @@ def flags(result: SampleResult, counted: Sequence[Hit] = ()) -> list[Flag]:
                     else mutation_hit.gene) or mutation_hit.gene
             out.append(Flag(agent.name, agent.kind, CHECK, name,
                             f"marker found, to confirm: {name}. {agent.about}."))
-        elif not agent.genes and agent.taxgroups and organism not in agent.taxgroups:
-            out.append(Flag(agent.name, agent.kind, NOT_ASSESSED, "",
-                            f"not assessed: the reference data for {agent.name.split(' (')[0]} "
-                            f"covers {', '.join(agent.taxgroups)}, and this genome was called "
-                            f"{species or 'unidentified'}. A blank here would not mean 'none'."))
+        elif agent.taxgroups and organism not in agent.taxgroups:
+            short = agent.name.split(" (")[0]
+            where = (f"the point-mutation data for {short} covers "
+                     f"{', '.join(agent.taxgroups)}, and this genome was called "
+                     f"{species or 'unidentified'}")
+            if agent.genes:
+                out.append(Flag(agent.name, agent.kind, GENES_ONLY, "",
+                                f"genes only: the acquired determinants were looked for and "
+                                f"not found, but {where}. Not a clear result."))
+            else:
+                out.append(Flag(agent.name, agent.kind, NOT_ASSESSED, "",
+                                f"not assessed: {where}. A blank here would not mean 'none'."))
         else:
             out.append(Flag(agent.name, agent.kind, CLEAR, "", ""))
     return out

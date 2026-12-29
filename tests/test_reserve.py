@@ -128,6 +128,19 @@ def test_a_species_the_mutation_data_covers_says_clear():
     assert _levels(flags)["Cefiderocol"] == "clear"
 
 
+def test_an_agent_with_both_routes_says_genes_only_where_the_mutations_are_not_covered():
+    """cfr and optrA were looked for in E. faecalis and not found. The ribosomal
+    mutations the catalogue holds cover E. faecium, S. aureus and S. pneumoniae,
+    and not faecalis -- so a bare blank would overclaim."""
+    flags = reserve.flags(_result("Enterococcus faecalis", "Enterococcus_faecalis"), [])
+    assert _levels(flags)["Linezolid (tedizolid)"] == "genes only"
+
+
+def test_the_same_agent_says_clear_where_both_routes_were_applied():
+    flags = reserve.flags(_result("Enterococcus faecium", "Enterococcus_faecium"), [])
+    assert _levels(flags)["Linezolid (tedizolid)"] == "clear"
+
+
 def test_a_gene_based_agent_is_assessed_for_every_species():
     """vanA can be found in anything; its column never reads 'not assessed'."""
     flags = reserve.flags(_result("Proteus mirabilis", None), [])

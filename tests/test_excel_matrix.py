@@ -4,7 +4,6 @@ instead of cells holding comma-separated lists nobody can compare across rows.
 
 from __future__ import annotations
 
-import pytest
 from openpyxl import load_workbook
 
 from hydra_amr.records import MlstCall, SampleResult, SpeciesCall
