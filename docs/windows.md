@@ -103,7 +103,47 @@ plain words.
 | **AMR drug classes** | The drug classes with a counted gene or an established mutation behind them. |
 | **Scores** | Resistance score (0-3), ESBL, carbapenemase, colistin resistance and virulence score. |
 | **Organism typing** | The typing for this organism. The *Typing* sheet gives every call with its evidence. |
+| **Reserve alerts** | Shown first, in red, when the assembly carries a marker against a last-line antibiotic. See below. |
 | **Analyses NOT performed** | Shown first, highlighted, when a database was missing. |
+
+### Reserve alerts
+
+Two different things are worth shouting about, and the block tells them apart.
+
+**A Reserve antibiotic is threatened.** A marker against one of the antibiotics
+in the WHO AWaRe **Reserve** group - linezolid, daptomycin, colistin,
+tigecycline, cefiderocol, ceftazidime-avibactam, meropenem-vaborbactam,
+plazomicin, quinupristin-dalfopristin, lefamulin, intravenous fosfomycin,
+ceftaroline. The drug you would escalate **to** may not work.
+
+**Escalation is forced.** MRSA, VRE, a carbapenemase. These are not resistance
+to a Reserve agent; they are the reason a patient is on one. WHO's Reserve list
+holds neither methicillin nor vancomycin, so a strict reading of AWaRe would
+pass over an MRSA in silence. HYDRA-Win does not.
+
+| What the cell says | What it rests on |
+| --- | --- |
+| **marker found: `<gene>`** | An acquired gene, counted with confidence. |
+| **marker found, to confirm: `<change>`** | A point mutation or a broken gene. Not every variant of these genes means non-susceptibility, so it needs confirming. |
+| *(empty)* | Looked for, not found. |
+| **not assessed** | The agent rests on point mutations, and the reference data holds none for this species. A blank here would not mean "none". |
+| **genes only** | The acquired genes were looked for and not found, but the mutation data does not cover this species. Not a clear result. |
+
+**A marker is not a susceptibility result.** These lines say what the assembly
+carries, never what the isolate will do to a patient. Confirm with a
+phenotypic test.
+
+**What does not raise a flag,** on purpose: the genes a species carries anyway.
+`fosA` in *Klebsiella*, `fosB` and `mepA` in the staphylococci, `oqxAB` in
+*Klebsiella*, the intrinsic `blaPDC` of *Pseudomonas*, `vanC` in
+*E. gallinarum* and *E. casseliflavus*, the accessory genes of a *van* cluster
+without its ligase, `erm` alone where the combination needs a streptogramin A
+determinant, and the porin losses that raise a carbapenem MIC without being a
+carbapenemase. A flag that fires on every isolate of a species stops being
+read.
+
+The same block appears on `Cumulative_results.xlsx`, one column per agent, to
+the left of the genes.
 
 **Gene names.** `blaKPC-2` means the gene is identical to KPC-2.
 `blaKPC (closest blaKPC-2)` means it is a KPC gene that is *not* identical to any known

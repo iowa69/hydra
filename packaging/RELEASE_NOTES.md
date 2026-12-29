@@ -2,16 +2,36 @@ One release for every platform: the Windows application and the `hydra` command 
 
 | For | File |
 |---|---|
-| **Windows** | `HYDRA-Win-v1.5.1-windows-x64.zip`: unzip into a folder you can write to (not Program Files), double-click `HYDRA-Win.exe`. [Guide](https://github.com/iowa69/hydra/blob/v1.5.0/docs/windows.md) |
-| **Linux and macOS** | `hydra_amr-1.5.0-py3-none-any.whl`: the `hydra` command. [Install](https://github.com/iowa69/hydra/blob/v1.5.0/README.md#install) |
-| **Source** | `hydra_amr-1.5.0.tar.gz` |
+| **Windows** | `HYDRA-Win-v1.5.1-windows-x64.zip`: unzip into a folder you can write to (not Program Files), double-click `HYDRA-Win.exe`. [Guide](https://github.com/iowa69/hydra/blob/v1.5.1/docs/windows.md) |
+| **Linux and macOS** | `hydra_amr-1.5.1-py3-none-any.whl`: the `hydra` command. [Install](https://github.com/iowa69/hydra/blob/v1.5.1/README.md#install) |
+| **Source** | `hydra_amr-1.5.1.tar.gz` |
 
 `SHA256SUMS.txt` lists the checksum of each file.
+
+**What's new in 1.5.1**
+
+- **Reserve alerts.** Every report now says which last-line antibiotics the
+  assembly's markers bear on: the WHO AWaRe Reserve agents, plus MRSA, VRE and
+  carbapenemases, which are not Reserve agents but are why a patient is on one.
+  An acquired gene is a flag; a point mutation is a flag to confirm. A species
+  the mutation data never covered says so rather than leaving a blank that would
+  read as "none". The determinants are a curated list, not a search of the
+  catalogue's labels: `optrA` is labelled `OXAZOLIDINONE` and would otherwise be
+  missed, and `blaSHV-12` is labelled `CEFIDEROCOL` and would otherwise fire on
+  every SHV-12 *Klebsiella*.
+- **`Cumulative_results.xlsx` is a matrix.** The Summary held five cells of
+  comma-separated gene names, which cannot be sorted, filtered or compared down a
+  column. Each gene now has a column of its own - AMR, stress, mutations,
+  virulence and plasmid replicons - and each MLST locus has one too, holding the
+  allele. The matrix sheets are unchanged.
+- **The download carries its version in its name.** The Windows zip and the
+  folder inside it are now `HYDRA-Win-v1.5.1`, so two versions no longer look
+  alike on disk. Databases a 1.5.0 folder downloaded are still found and reused.
 
 **What's new since 1.4.0**
 
 - **HYDRA-Win moved here** from its own repository, and its version number follows Hydra's: 1.5.0 comes after HYDRA-Win 0.7.0. Databases an earlier HYDRA-Win downloaded are reused.
-- **The `hydra` command now uses the engine HYDRA-Win corrected**, so its results change. Genes are named and counted by AMRFinderPlus's own rules, an allele name needs an exact match, and several wrong calls are fixed. [Every change, with its reason](https://github.com/iowa69/hydra/blob/v1.5.0/docs/engine-changes.txt). The performance figures in the README were measured with 1.4.0 and have not been re-run.
+- **The `hydra` command now uses the engine HYDRA-Win corrected**, so its results change. Genes are named and counted by AMRFinderPlus's own rules, an allele name needs an exact match, and several wrong calls are fixed. [Every change, with its reason](https://github.com/iowa69/hydra/blob/v1.5.1/docs/engine-changes.txt). The performance figures in the README were measured with 1.4.0 and have not been re-run.
 - **VFDB comes with Hydra** (the files of 25 December 2026), because its site now refuses automated downloads. The core set stays the default; the full set, with predicted genes, is optional in the `hydra` command: `hydra db download vfdb_full`, then `-d vfdb_full`.
 
 **Fixed**
@@ -49,4 +69,4 @@ One release for every platform: the Windows application and the `hydra` command 
 
 **On first launch** HYDRA-Win downloads the four databases it may not ship: CARD, the Ridom *spa* database, hicap's capsule database and ShigEiFinder. Everything else works with no network. If a PC cannot reach them, copy them from another PC (**Databases… → Import from folder…**).
 
-**Databases and licences:** [what the zip carries, from where and under which terms](https://github.com/iowa69/hydra/blob/v1.5.0/docs/databases.md), and `db/DATABASES.txt` inside the zip.
+**Databases and licences:** [what the zip carries, from where and under which terms](https://github.com/iowa69/hydra/blob/v1.5.1/docs/databases.md), and `db/DATABASES.txt` inside the zip.

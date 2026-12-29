@@ -33,8 +33,8 @@ and every file there has the same version and the same analysis engine.
 | For | Download | How to start |
 |---|---|---|
 | **Windows**, a window with drag and drop, no installation | [**the Windows zip**](https://github.com/iowa69/hydra/releases/latest), named for its version, e.g. `HYDRA-Win-v1.5.1-windows-x64.zip` (about 100 MB) | Unzip, double-click `HYDRA-Win.exe`. [Windows guide](docs/windows.md) |
-| **Linux and macOS**, the `hydra` command | [hydra_amr-1.5.0-py3-none-any.whl](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0-py3-none-any.whl) | [Install it with conda and pip](#install) |
-| **Source** | [hydra_amr-1.5.0.tar.gz](https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0.tar.gz) | |
+| **Linux and macOS**, the `hydra` command | [hydra_amr-1.5.1-py3-none-any.whl](https://github.com/iowa69/hydra/releases/download/v1.5.1/hydra_amr-1.5.1-py3-none-any.whl) | [Install it with conda and pip](#install) |
+| **Source** | [hydra_amr-1.5.1.tar.gz](https://github.com/iowa69/hydra/releases/download/v1.5.1/hydra_amr-1.5.1.tar.gz) | |
 
 Windows analyses assemblies (FASTA) and writes Excel workbooks. The `hydra` command also
 analyses raw reads (FASTQ) and writes TSV, JSON, HTML and Excel.
@@ -76,7 +76,7 @@ Measured on **2933 published *Klebsiella* genomes** whose sequence type was reco
 
 <!-- METRICS:END -->
 
-These figures were measured with Hydra 1.4.0. The engine in 1.5.0 counts and names genes by
+These figures were measured with Hydra 1.4.0. The engine in 1.5.1 counts and names genes by
 AMRFinderPlus's own rules and corrects several calls
 ([what changed](docs/engine-changes.txt)), and the cohort has not been re-run with it.
 
@@ -93,7 +93,7 @@ The `hydra` command, for Linux and macOS. On Windows, use the [zip](#download).
 conda create -n hydra -c conda-forge -c bioconda \
     python=3.11 pip blast minimap2 samtools mash pysam pandas numpy scipy openpyxl
 conda activate hydra
-pip install https://github.com/iowa69/hydra/releases/download/v1.5.0/hydra_amr-1.5.0-py3-none-any.whl
+pip install https://github.com/iowa69/hydra/releases/download/v1.5.1/hydra_amr-1.5.1-py3-none-any.whl
 
 hydra db download     # genes, mutations, every PubMLST scheme, SCCmec, lineage, sketches
 hydra db check        # verify everything loads

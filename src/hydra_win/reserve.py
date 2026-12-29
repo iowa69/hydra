@@ -102,12 +102,12 @@ AGENTS: tuple[Agent, ...] = (
     Agent("MRSA", "escalation",
           "methicillin resistance: a beta-lactam will not do, so treatment moves "
           "to vancomycin and the Reserve agents beyond it",
-          genes=(r"mecA", r"mecB", r"mecC", r"mecD")),
+          genes=(r"mec[ABCD]\d?",)),
     Agent("VRE", "escalation",
           "acquired vancomycin resistance, which leaves linezolid and daptomycin "
           "as the usual next step. vanC, intrinsic to E. gallinarum and "
           "E. casseliflavus, is deliberately not counted",
-          genes=(r"van[ABDEFGILMN]",)),
+          genes=(r"van[ABDEGLMN]",)),
     Agent("Carbapenemase", "escalation",
           "a carbapenem-hydrolysing enzyme, which is what puts an isolate on "
           "ceftazidime-avibactam, meropenem-vaborbactam or cefiderocol. Porin "
@@ -136,7 +136,7 @@ AGENTS: tuple[Agent, ...] = (
     Agent("Colistin (polymyxin B)", "reserve",
           "WHO AWaRe Reserve. mcr is the acquired, transferable determinant; "
           "mgrB, pmrAB and phoPQ changes are the commoner chromosomal route",
-          genes=(r"mcr-[\d.]+", r"mcr-\d+(\.\d+)?"),
+          genes=(r"mcr-[\d.]+(_set)?",),
           tokens=("COLISTIN", "POLYMYXIN")),
     Agent("Tigecycline (eravacycline, omadacycline)", "reserve",
           "WHO AWaRe Reserve. tet(X3) onwards and tmexCD-toprJ are the acquired "
@@ -153,7 +153,8 @@ AGENTS: tuple[Agent, ...] = (
           taxgroups=_BLI_TAXGROUPS),
     Agent("Meropenem-vaborbactam (imipenem-relebactam)", "reserve",
           "WHO AWaRe Reserve. The newer boronate inhibitors; metallo-enzymes "
-          "defeat them, and the catalogue marks the mutations that do too",
+          "defeat them, and the catalogue marks the enzymes and mutations that do too",
+          genes=(r"blaCMY-185", r"blaVEB-9"),
           tokens=("VABORBACTAM", "TANIBORBACTAM", "XERUBORBACTAM"),
           taxgroups=_BLI_TAXGROUPS),
     Agent("Cefiderocol", "reserve",
@@ -180,7 +181,7 @@ AGENTS: tuple[Agent, ...] = (
           "WHO AWaRe Reserve. The plasmid-borne fosA variants. Bare fosA is "
           "chromosomal in Klebsiella and Enterobacter, and fosB in the "
           "staphylococci; neither is counted",
-          genes=(r"fosA[2-9]\d*", r"fosA1\d+", r"fosC2", r"fosL\d"),
+          genes=(r"fosA\d+(\.\d+)?(_fam)?", r"fosC2", r"fosL\d"),
           tokens=("FOSFOMYCIN",)),
     Agent("Ceftaroline (ceftobiprole)", "reserve",
           "WHO AWaRe Reserve. The mecA variant whose PBP2a binds ceftaroline poorly",
@@ -201,8 +202,8 @@ INTRINSIC_TO: dict[str, tuple[str, ...]] = {
     r"fosB": ("Staphylococcus", "Bacillus", "Listeria"),
     r"mepA": ("Staphylococcus",),
     r"oqx[AB]\d*": ("Klebsiella",),
-    r"van[A-Z]\d?(/\d)?-?C\w*": ("Enterococcus gallinarum", "Enterococcus casseliflavus"),
     r"vanC\d?(/\d)?": ("Enterococcus gallinarum", "Enterococcus casseliflavus"),
+    r"eat\(A\)": ("Enterococcus faecalis",),
     r"blaPDC-\d+": ("Pseudomonas",),
     r"blaOXA-(51|64|65|66|68|69|71|78|90|91|92|94|95|98)\w*": ("Acinetobacter baumannii",),
     r"icr-Mo": ("Moraxella",),
@@ -232,12 +233,26 @@ NOT_ON_THEIR_OWN: dict[str, str] = {
     r"blaOXA-15": "a narrow-spectrum oxacillinase, labelled CEFIDEROCOL for rare variants",
     r"erm\(\w+\)": "streptogramin B only; the combination needs an A determinant",
     r"tet\(X[12]?\)": "the original tet(X) does not reach tigecycline",
-    r"vanH\w*": "an accessory gene of the van cluster; vanA/vanB is the call",
-    r"van[RSTXY]\w*": "accessory genes of the van cluster; vanA/vanB is the call",
-    r"vanJ|vanK\w*|vanW\w*|vanZ\w*": "accessory genes of the van cluster",
-    r"abaF|fom[AB]|fos-\w+|fosA|fosB|fosB\d|fosD|fosX|fos[A-Z]_\w+":
+    # Every van gene whose letter is not one of the acquired ligases above: the
+    # accessory and regulatory genes of the clusters (vanH, vanS, vanR, vanX,
+    # vanY, vanZ...), the suffixed copies of glycopeptide-producing and
+    # environmental organisms (vanA-Pa, vanH-Sc, vanXY-c2/3), and the ligases of
+    # those organisms (vanF of Paenibacillus, vanI, vanO, vanP). A new acquired
+    # ligase belongs in the VRE list, not here.
+    r"van(?![ABDEGLMN]$)[A-Za-z]+[\w./-]*":
+        "accessory, regulatory or producer-organism genes of a van cluster; the "
+        "acquired ligase (vanA, vanB and kin) is the call",
+    r"mecI_of_mec[AC]|mecR1":
+        "the mec operon's sensor and repressor; mecA or mecC is the call",
+    # ABC-F ribosomal protection proteins. Each is intrinsic to its own genus, and
+    # between them they cover Brachyspira, Bacillus, Clostridium, Enterococcus and
+    # the coagulase-negative staphylococci. vga, lsa and cfr are the acquired ones.
+    r"eat\(\w\)|sal\(\w\)|vmlR|cplR|taeA|tva\(\w\)|nms|lmrC_abcf":
+        "an intrinsic ABC-F ribosomal protection protein of its host genus",
+    r"abaF|fom[AB]|fos-\w+|fos[A-Z]_\w+"
+    r"|fos(A|B[-\w]*|C|D|E|F|G|H|I|K|LL|M\d|S|U\d|X\w*|Y|Z|_related)":
         "chromosomal or environmental fosfomycin genes, not the plasmid fosA variants",
-    r"mgrB|pmr[ABCDE]|pho[PQ]|crrB|eptB|arnT|basR|basS":
+    r"mgrB|pmr[ABCDE]|pho[PQ]|crrB|eptB|arnT|basR|basS|qse[BC]_rel":
         "regulators read through their point mutations, not their presence",
 }
 
@@ -264,8 +279,18 @@ def intrinsic_to(gene: str, species: str) -> bool:
     return False
 
 
+def _label(drug_class: str, subclass: str) -> str:
+    """Class and subclass as one string to search.
+
+    Joined by a bar, not a space: "MACROLIDE/STREPTOGRAMIN" and
+    "AZITHROMYCIN/..." put together with a space contain "STREPTOGRAMIN A",
+    which would make every msr(D) a quinupristin-dalfopristin finding.
+    """
+    return f"{drug_class or ''}|{subclass or ''}".upper()
+
+
 def _carries(hit: Hit, tokens: Sequence[str]) -> bool:
-    label = f"{hit.drug_class or ''} {hit.subclass or ''}".upper()
+    label = _label(hit.drug_class, hit.subclass)
     return any(token in label for token in tokens)
 
 
@@ -330,7 +355,7 @@ def unclassified(rows: Iterable[tuple[str, str, str]]) -> list[str]:
     known = [pattern for agent in AGENTS for pattern in agent.genes]
     seen: dict[str, None] = {}
     for gene, drug_class, subclass in rows:
-        label = f"{drug_class or ''} {subclass or ''}".upper()
+        label = _label(drug_class, subclass)
         if not any(token in label for token in DRIFT_TOKENS):
             continue
         if _matches(known, gene) or _matches(INTRINSIC_TO, gene) \

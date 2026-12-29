@@ -183,3 +183,44 @@ def test_the_escalation_agents_are_marked_as_such():
     assert kinds["MRSA"] == "escalation" and kinds["VRE"] == "escalation"
     assert kinds["Carbapenemase"] == "escalation"
     assert kinds["Linezolid (tedizolid)"] == "reserve"
+
+
+# ---------------------------------------------------------------- the curated edges
+@pytest.mark.parametrize("gene, species", [
+    # D-Ala-D-Lac ligases of glycopeptide producers and environmental organisms.
+    # VRE means acquired resistance in an enterococcus, not a ligase anywhere.
+    ("vanF", "Paenibacillus popilliae"),
+    ("vanI", "Desulfitobacterium hafniense"),
+    ("vanO", "Rhodococcus equi"),
+    ("vanA-Pa", "Streptomyces coelicolor"),       # the producer's own copy
+    ("vanH-A", "Enterococcus faecium"),           # an accessory gene of the cluster
+    ("vanXY-c2/3", "Enterococcus gallinarum"),
+    ("mecR1", "Staphylococcus aureus"),           # the operon's sensor, not PBP2a
+    ("eat(A)", "Enterococcus faecalis"),          # intrinsic ABC-F
+    ("sal(A)", "Staphylococcus sciuri"),
+    ("fosA_PA1129", "Pseudomonas aeruginosa"),    # the chromosomal fosA
+])
+def test_a_determinant_the_table_deliberately_excludes_raises_nothing(gene, species):
+    assert _fired(reserve.flags(_result(species), [_gene(gene)])) == set()
+
+
+@pytest.mark.parametrize("gene, agent", [
+    ("mecA1", "MRSA"),              # PBP2a family, per the catalogue's own family name
+    ("mecC3", "MRSA"),
+    ("fosA7.2", "Fosfomycin (IV)"),
+    ("fosA5_fam", "Fosfomycin (IV)"),
+    ("mcr-3_set", "Colistin (polymyxin B)"),
+    ("blaVEB-9", "Meropenem-vaborbactam (imipenem-relebactam)"),
+])
+def test_a_determinant_the_catalogue_added_is_classified(gene, agent):
+    flags = reserve.flags(_result("Klebsiella pneumoniae"), [_gene(gene)])
+    assert (agent, "flag") in _fired(flags)
+
+
+def test_the_class_and_subclass_are_not_run_together_into_a_token():
+    """msr(D) is MACROLIDE/STREPTOGRAMIN + AZITHROMYCIN/..., and joining those with
+    a space spells 'STREPTOGRAMIN A' across the boundary."""
+    hit = _mut("msr(D)", "x", drug_class="MACROLIDE/STREPTOGRAMIN",
+               subclass="AZITHROMYCIN/ERYTHROMYCIN/STREPTOGRAMIN B")
+    flags = reserve.flags(_result("Streptococcus pneumoniae", "Streptococcus_pneumoniae"), [hit])
+    assert ("Quinupristin-dalfopristin", "check") not in _fired(flags)
