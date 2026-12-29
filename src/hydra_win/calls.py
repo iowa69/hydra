@@ -32,7 +32,7 @@ gene (NCBI's can include a signal peptide another catalogue lacks).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Sequence
 
 from hydra_amr.config import Thresholds
@@ -78,6 +78,10 @@ class Bar:
     #: report on coverage alone, so for their catalogues the coverage floor is
     #: the whole rule and the flag would otherwise veto it.
     partial_counts: bool = False
+    #: Whether the user set *coverage*: a typed 90 is not Automatic.
+    coverage_set: bool = False
+    #: database -> (identity, coverage) it was searched at, only where the user set them.
+    searched: dict = field(default_factory=dict)
 
 
 AUTOMATIC = Bar()
@@ -127,20 +131,22 @@ RULE_TEXT = (f"a gene counts as detected only if one database at its locus match
              "only where the AMRFinderPlus protein search calls it too: a confident call "
              "that only other catalogues make (mostly chromosomal efflux pumps and "
              "regulators NCBI leaves out of AMRFinderPlus) is listed under 'other "
-             "catalogues only', not counted. Every other hit is listed under 'to check' "
-             "with the reason, and every hit stays on its sheet.")
+             "catalogues only', not counted. Every other hit of that search is listed under "
+             "'to check' with the reason. A weaker hit that only other catalogues make is not "
+             "on this page: it is on the AMR_to_check sheet, and every hit stays on its sheet.")
 
 
 def rule_text(bar: Bar = AUTOMATIC) -> str:
     """The counting rule in words, for the workbooks."""
-    if bar == AUTOMATIC:
+    if replace(bar, searched={}) == AUTOMATIC:  # the search has its own rows on the Summary
         return RULE_TEXT
     identity = (f">= {bar.identity:g}% identity (set by user, replacing NCBI's cut-off for "
                 "each gene family)" if bar.identity is not None else
                 f"the identity NCBI curates for its gene family, or >= {CONFIDENT_IDENTITY:g}% "
                 "where it sets none")
     coverage = (f">= {bar.coverage:g}% of the reference gene"
-                + (" (set by user)" if bar.coverage != CONFIDENT_COVERAGE else ""))
+                + (" (set by user)" if bar.coverage_set or bar.coverage != CONFIDENT_COVERAGE
+                   else ""))
     who = ("whichever database calls it (set by user: Automatic counts only what the "
            "AMRFinderPlus protein search calls too)" if bar.other_catalogues else
            "and only where the AMRFinderPlus protein search calls it too; the others are "
@@ -148,7 +154,9 @@ def rule_text(bar: Bar = AUTOMATIC) -> str:
     return (f"NOT the Automatic rule. A gene counts as detected if one database at its locus "
             f"matches it at {identity}, over {coverage}, not cut by a contig end, with no "
             f"internal stop codon and not split by inserted sequence, {who}. Every other hit is "
-            "listed under 'to check' with the reason, and every hit is on All_hits.")
+            "listed under 'to check' with the reason"
+            + ("" if bar.other_catalogues else ", or, if only other catalogues make it, on the "
+               "AMR_to_check sheet alone") + ". Every hit is on All_hits.")
 
 
 @dataclass(frozen=True)

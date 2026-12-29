@@ -1,0 +1,457 @@
+"""The workbook bugs fixed in 1.5.1, on synthetic results (no BLAST, no databases)."""
+
+from __future__ import annotations
+
+import zipfile
+
+import pytest
+from openpyxl import load_workbook
+
+from hydra_amr.records import (CONTIG_END_RESOLUTION, MutationDetail, SampleResult, SpeciesCall,
+                               TypingResult)
+from hydra_amr.typing.organisms import registry as organisms
+from hydra_win import calls, core, excel
+from test_excel import _hit, _result, _table
+
+
+def _genome(tmp_path, result, info=None):
+    return load_workbook(excel.write_genome_workbook(
+        result, tmp_path / f"{result.sample}.xlsx", info,
+        databases=("ncbi", "protein", "card", "megares")))
+
+
+def _cumulative(tmp_path, *results, info=None):
+    return load_workbook(excel.write_cumulative_workbook(
+        list(results), tmp_path / "Cumulative_results.xlsx", info))
+
+
+def _summary(wb):
+    return {r[0]: r[1] for r in wb["Summary"].iter_rows(values_only=True) if r[0]}
+
+
+def _replicon(name="g", **kw):
+    return _hit(name, "plasmidfinder", "IncX3_1", start=100, end=473, contig="plasmid_B",
+                element_type="PLASMID", drug_class="", **kw)
+
+
+def _virulence(name="g", **kw):
+    return _hit(name, "vfdb", "iucA", start=50000, end=51700, element_type="VIRULENCE",
+                drug_class="", **kw)
+
+
+# ---- B112, B114, B32: the user's cut-offs for plasmids and virulence genes ----
+def _counted(cat, settings, hit):
+    result = _result("g")
+    result.hits = [hit]
+    result.hydra_win_bar = settings.bar()
+    return bool(excel.primary_genes(result, cat))
+
+
+@pytest.mark.parametrize("settings", [
+    dict(min_identity=80.0, min_coverage=80.0),                    # the abricate preset
+    dict(per_database={"plasmidfinder": (80.0, 60.0)})])
+def test_a_replicon_found_at_the_users_cutoff_is_counted(settings):
+    found = _replicon(identity=88.0)
+    assert _counted(excel.PLASMID, core.Settings(**settings), found)
+    assert not _counted(excel.PLASMID, core.Settings(), found)     # Automatic is as it was
+
+
+def test_a_virulence_gene_found_at_the_users_coverage_is_counted():
+    found = _virulence(coverage=70.0, resolution="PARTIAL")
+    staramr = core.Settings(min_identity=98.0, min_coverage=60.0)
+    assert _counted(excel.VIRULENCE, staramr, found)
+    assert not _counted(excel.VIRULENCE, core.Settings(), found)
+
+
+def test_another_databases_cutoff_leaves_plasmids_alone():
+    settings = core.Settings(per_database={"card": (70.0, None)})
+    assert not _counted(excel.PLASMID, settings, _replicon(identity=88.0))
+
+
+@pytest.mark.parametrize("coverage, counted", [
+    (None, True), (75.0, True), (89.0, True), (90.0, False), (91.0, False)])
+def test_a_lower_counted_coverage_never_loses_a_replicon(coverage, counted):
+    found = _replicon(coverage=70.0, resolution="PARTIAL")
+    assert _counted(excel.PLASMID, core.Settings(gene_coverage=coverage), found) is counted
+
+
+def test_a_lower_counted_coverage_also_counts_more_virulence_genes():
+    found = _virulence(coverage=70.0, resolution="PARTIAL")
+    assert _counted(excel.VIRULENCE, core.Settings(gene_coverage=65.0), found)
+    assert not _counted(excel.VIRULENCE, core.Settings(gene_coverage=90.0),
+                        _virulence(coverage=85.0, resolution="PARTIAL"))
+
+
+def test_the_rule_text_knows_a_typed_90_from_automatic():
+    assert calls.rule_text(core.Settings().bar()) == calls.RULE_TEXT
+    assert ">= 90% of the reference gene (set by user)" in calls.rule_text(
+        core.Settings(gene_coverage=90.0).bar())
+    # The search cut-offs do not change what a resistance gene needs.
+    assert calls.rule_text(core.Settings(min_identity=85.0).bar()) == calls.RULE_TEXT
+
+
+# ---- B121, B95: one typing column per organism --------------------------------
+def _typed(name, species, key, **typed):
+    """A genome with these calls (scheme=call) from the organism module *key*."""
+    genus, _, rest = species.partition(" ")
+    result = SampleResult(sample=name, inputs=[f"{name}.fasta"])
+    result.species = SpeciesCall(name=species, genus=genus, species=rest)
+    result.typing = organisms.relabel([TypingResult(scheme=s, call=c) for s, c in typed.items()],
+                                      organism=species, key=key)
+    return result
+
+
+def _mixed():
+    return [_typed("GBS1", "Streptococcus agalactiae", "sagalactiae", cps="III"),
+            _typed("HI1", "Haemophilus influenzae", "hinfluenzae", mlst="103"),
+            _typed("NM1", "Neisseria meningitidis", "nmeningitidis", cps="B", mlst="11")]
+
+
+def test_no_organisms_call_is_under_another_organisms_heading(tmp_path):
+    wb = _cumulative(tmp_path, *_mixed())
+    rows = {r["Assembly"]: r for r in _table(wb["Summary"])}
+    typed = {name: {title: value for title, value in row.items()
+                    if ": " in title and value} for name, row in rows.items()}
+    assert {name: sorted(v.values()) for name, v in typed.items()} == {
+        "GBS1": ["III"], "HI1": ["103"], "NM1": ["11", "B"]}
+    for name, organism in (("GBS1", "Streptococcus agalactiae"),
+                           ("HI1", "Haemophilus influenzae"), ("NM1", "Neisseria meningitidis")):
+        assert all(title.startswith(organism + ": ") for title in typed[name]), typed[name]
+
+
+def test_the_typing_matrix_keeps_the_organisms_apart(tmp_path):
+    ws = _cumulative(tmp_path, *_mixed())["Typing_matrix"]
+    bands = [c.value for c in ws[1]][4:]
+    assert bands == ["Haemophilus influenzae", "Neisseria meningitidis",
+                     "Neisseria meningitidis", "Streptococcus agalactiae"]
+    cells = {ws.cell(row=r, column=1).value: [ws.cell(row=r, column=c).value or ""
+                                              for c in range(5, 9)] for r in range(3, 6)}
+    assert cells == {"GBS1": ["", "", "", "III"], "HI1": ["103", "", "", ""],
+                     "NM1": ["", "B", "11", ""]}
+
+
+def test_a_group_c_or_g_emm_type_does_not_name_the_column_of_the_others():
+    pyogenes = "Streptococcus pyogenes"
+    results = [_typed("A", pyogenes, "spyogenes", emm="stG485.0"),
+               _typed("B", pyogenes, "spyogenes", emm="emm1.0")]
+    assert "group C/G" in results[0].typing[0].heading
+    titles, _ = excel.cumulative_summary_rows(results)
+    [title] = [t for t in titles if t.startswith(pyogenes)]
+    assert "group C/G" not in title and "emm" in title
+
+
+# ---- B97, B123, B130: why a genome has no organism typing ----------------------
+def _untyped(name, warning, species="Staphylococcus aureus"):
+    result = _typed(name, species, "")
+    result.warnings = [warning] if warning else []
+    return result
+
+
+SKIPPED = "Staphylococcus aureus typing skipped: its database is not installed."
+FAILED = "Staphylococcus aureus typing failed: blastn exited with status 3"
+
+
+@pytest.mark.parametrize("warning, species, reason", [
+    (SKIPPED, "Staphylococcus aureus", "data not installed"),
+    (FAILED, "Staphylococcus aureus", "typing failed (see Warnings)"),
+    ("", "Klebsiella pneumoniae", "no module for this species")])
+def test_every_sheet_gives_the_same_reason_for_missing_typing(tmp_path, warning, species, reason):
+    typed = _typed("SA1", "Staphylococcus aureus", "saureus", spa="t008")
+    untyped = _untyped("X2", warning, species)
+    assert excel.headline(untyped)["typing"] == reason
+    summary = _summary(_genome(tmp_path, untyped))
+    assert summary["Organism typing"] == reason
+    assert summary["Lineage / serotype typing"] == (reason if warning else
+                                                    "no scheme applies to this species")
+    wb = _cumulative(tmp_path, typed, untyped)
+    assert _table(wb["Summary"])[1]["Organism typing (headline)"] == reason
+    ws = wb["Typing_matrix"]
+    assert ws["D4"].value == reason
+    spa = ws["E4"]
+    if warning:                             # a module applies: its cells are not left blank
+        assert spa.value == "not determined"
+        assert spa.fill.fgColor.rgb.endswith(excel.MISSING_FILL)
+    else:
+        assert not spa.value and spa.fill.fill_type is None
+
+
+# ---- B94: the note of an empty Typing_matrix ------------------------------------
+def test_the_note_of_an_empty_typing_matrix_overwrites_no_genome(tmp_path):
+    results = [_untyped(name, "", "Pseudomonas aeruginosa") for name in ("PA1", "PA2", "PA3")]
+    ws = _cumulative(tmp_path, *results)["Typing_matrix"]
+    column = [c.value for c in ws["A"]]
+    assert column[2:5] == ["PA1", "PA2", "PA3"]
+    assert "No typing scheme applied to any assembly in this run." in column[5:]
+
+
+# ---- B89: evidence longer than Excel's tallest row -------------------------------
+def test_long_evidence_fits_in_a_row_excel_can_show(tmp_path):
+    result = _typed("SE1", "Salmonella enterica", "salmonella", serovar="Enteritidis",
+                    spi="SPI-1, SPI-2")
+    serovar, spi = result.typing
+    serovar.alleles = {"O": "9", "H1": "g,m"}
+    typing = _genome(tmp_path, result)["Typing"]
+    assert typing.column_dimensions["G"].width == 60
+    spi.alleles = {f"SPI-{n}": "complete: 100% of SPI-1_1_Salmonella-Typhimurium-LT2_NC_003197 at "
+                               "99.2% identity, NODE_1_length_478543_cov_38:102345-141234"
+                   for n in range(1, 16)}
+    spi.alleles.update({f"SGI{n}": "absent: no hit above 85% identity" for n in range(1, 6)})
+    spi.alleles["interpretation"] = "word " * 60
+    typing = _genome(tmp_path, result)["Typing"]
+    [row] = [r for r in typing.iter_rows(min_row=5) if r[3].value == "SPI-1, SPI-2"]
+    assert excel._lines(row[6].value, 60) > 40
+    assert excel._lines(row[6].value, int(typing.column_dimensions["G"].width)) <= 27
+    assert {cell.alignment.vertical for cell in row} == {"top"}      # beside its first line
+    assert row[6].alignment.wrap_text and not row[3].alignment.wrap_text
+
+
+# ---- B87: one call's identity and coverage, side by side --------------------------
+def test_the_pivots_identity_and_coverage_come_from_the_same_call(tmp_path):
+    result = _result("g", kpc=False)
+    place = dict(contig="contig_9", start=1, end=611, drug_class="AMINOGLYCOSIDE")
+    result.hits += [
+        _hit("g", "protein", "aadA1", coverage=76.89, method="PARTIALX", resolution="PARTIAL",
+             **place),
+        _hit("g", "ncbi", "aadA1", coverage=77.0, resolution="PARTIAL", primary=False, **place),
+        _hit("g", "megares", "AADA1", identity=99.35, coverage=90.5, primary=False, **place)]
+    ws = _genome(tmp_path, result)["Pivot"]
+    row = {r["Gene"]: r for r in _table(ws, header_row=5)}["aadA1"]
+    assert "99.3% identity, 90.5% coverage" in row["Confident call"]
+    assert (row["Best identity (%)"], row["Coverage (%)"]) == (99.35, 90.5)
+    for cell in ws[5]:
+        assert bool(cell.comment) == (cell.value in ("Best identity (%)", "Coverage (%)"))
+
+
+# ---- B96: the resistance above a gene in Mutations_matrix --------------------------
+def _mutation(name, gene, change, resistance, *, call_type="substitution", start=9000):
+    cut = call_type == "contig_end"
+    return _hit(name, "protein", gene, start=start, end=start + 140, method="POINTX",
+                resolution=CONTIG_END_RESOLUTION if cut else "POINT", drug_class="",
+                mutation=MutationDetail(
+                    symbol=f"{gene} (contig end)" if cut else f"{gene}_{change}",
+                    call_type=call_type, type_label=call_type, protein_change=change,
+                    resistance=resistance))
+
+
+NOT_ESTABLISHED = "loss of function not established: the gene is cut by a contig end"
+
+
+def _mutated(name, *hits):
+    result = _result(name)
+    result.hits = list(hits)
+    return result
+
+
+def test_the_header_of_a_gene_covers_every_genomes_calls(tmp_path):
+    wb = _cumulative(
+        tmp_path,
+        _mutated("A", _mutation("A", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end"),
+                 _mutation("A", "nfxB", "A38G", "quinolone resistance"),
+                 _mutation("A", "ompK35", "", NOT_ESTABLISHED, call_type="contig_end")),
+        _mutated("B", _mutation("B", "mgrB", "Q30*", "colistin resistance; loss of function",
+                                call_type="disruption_stop"),
+                 _mutation("B", "nfxB", "R42H", "colistin resistance")))
+    ws = wb["Mutations_matrix"]
+    above = {ws.cell(row=3, column=c).value: ws.cell(row=2, column=c).value for c in (5, 6, 7)}
+    assert above == {"mgrB": "colistin resistance; loss of function",
+                     "nfxB": "colistin resistance\nquinolone resistance",
+                     "ompK35": NOT_ESTABLISHED}
+    assert ws.row_dimensions[2].height >= 15 * excel._lines(NOT_ESTABLISHED, 17)
+
+
+# ---- B98, B113, B124: genes the matrices leave out are listed with the reason ------
+def test_every_gene_left_out_of_a_matrix_is_on_the_to_check_sheet(tmp_path):
+    first, second = _result("g1"), _result("g2")
+    first.hits += [
+        _hit("g1", "protein", "merA", start=80000, end=81100, coverage=70.0, drug_class="MERCURY",
+             element_type="STRESS", method="PARTIALX", resolution="PARTIAL"),
+        _virulence("g1", coverage=65.0, resolution="PARTIAL"), _replicon("g1", identity=93.0)]
+    wb = _cumulative(tmp_path, first, second)
+    listed = {(r["Assembly"], r["Category"], r["Gene"]): r["Confident call"]
+              for r in _table(wb["AMR_to_check"])}
+    assert listed == {
+        ("g1", "Stress", "merA"): "check: partial: 70% of the reference gene",
+        ("g1", "Virulence", "iucA"): "check: partial: 65% of the reference gene",
+        ("g1", "Plasmid", "IncX3_1"): "check: 93% identity, below the 95% PlasmidFinder applies"}
+    for sheet, gene in (("AMR_matrix", "merA"), ("Virulence_matrix", "iucA"),
+                        ("Plasmids_matrix", "IncX3_1")):
+        assert gene not in [c.value for c in wb[sheet][2]]           # still not counted
+
+
+# ---- B90: a name that starts with '=' is text ---------------------------------------
+def test_a_name_that_starts_with_an_equals_sign_is_no_formula(tmp_path):
+    result = _result("=1+2")
+    for hit in result.hits:
+        hit.sequence = "=contig_1"
+    for wb in (_genome(tmp_path, result), _cumulative(tmp_path, result, _result("g2"))):
+        assert not [(ws.title, cell.coordinate) for ws in wb for row in ws.iter_rows()
+                    for cell in row if cell.data_type == "f"]
+        assert _table(wb["All_hits"])[0]["Contig"] == "=contig_1"
+        assert "=1+2" in [c.value for row in wb["Summary"].iter_rows() for c in row]
+
+
+# ---- B88: the caveat in a Pivot cell can be read --------------------------------------
+def test_a_pivot_caveat_is_not_shrunk(tmp_path):
+    hits = [_mutation("g", "gyrA", "S83I", "quinolone resistance")]
+    ws = _genome(tmp_path, _mutated("g", *hits))["Pivot"]
+    assert ws["E6"].value == "S83I" and ws["E6"].alignment.shrink_to_fit
+    assert ws.column_dimensions["E"].width == 7
+    hits.append(_mutation("g", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end", start=100))
+    ws = _genome(tmp_path, _mutated("g", *hits))["Pivot"]
+    [cell] = [c for c in ws["E"] if c.value == "cut by contig end - not assessed"]
+    assert cell.alignment.wrap_text and not cell.alignment.shrink_to_fit
+    assert ws.column_dimensions["E"].width >= 17
+
+
+# ---- B92: a note's box holds its text ----------------------------------------------------
+def test_the_box_of_a_note_is_as_large_as_its_text(tmp_path):
+    result = _mutated("g", _mutation("g", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end"))
+    path = excel.write_genome_workbook(result, tmp_path / "g.xlsx", databases=("protein",))
+    with zipfile.ZipFile(path) as book:
+        boxes = "".join(book.read(name).decode() for name in book.namelist() if "vml" in name)
+    assert "width:320px" in boxes and "height:79px" not in boxes
+    short, long = excel._note("ncbi: blaKPC-2"), excel._note("word " * 60 + "\nend")
+    assert short.height < 79 < 16 * 7 < long.height
+
+
+# ---- B91: the verdicts and the legend of the Pivot fit their cells ------------------------
+def test_the_pivots_verdicts_and_legend_fit(tmp_path):
+    ws = _genome(tmp_path, _result("g"))["Pivot"]
+    assert ws.column_dimensions["D"].width >= len(calls.NOT_COUNTED) + 2
+    assert all(ws.cell(row=r, column=4).alignment.wrap_text for r in range(6, ws.max_row + 1))
+    legend = {c.value: c for c in ws[3][3:] if c.value and "=" not in c.value}
+    assert set(legend) == {band for _, _, band in excel.IDENTITY_BANDS} | {"mutation"}
+    assert all(c.alignment.shrink_to_fit for c in legend.values())
+
+
+# ---- B101, B129: stress genes have a column of their own -----------------------------------
+def test_stress_genes_are_not_among_the_amr_genes(tmp_path):
+    result = _result("g1")
+    result.hits.append(_hit("g1", "protein", "merA", start=80000, end=81600, method="EXACTX",
+                            element_type="STRESS", drug_class="MERCURY"))
+    row = _table(_cumulative(tmp_path, result, _result("g2"))["Summary"])[0]
+    assert row["AMR genes (n)"] == 2 and row["AMR genes"] == "blaSHV-11, blaKPC-2"
+    assert row["Stress genes (biocide/metal/heat)"] == "merA"
+    assert row["Stress genes (biocide/metal/heat) (n)"] == 1
+    assert row["Point mutations / disruptions"].startswith("gyrA_S83I")
+
+
+# ---- B100: the colour of a cell with several kinds of call ------------------------------------
+def test_a_real_change_decides_the_colour_of_a_matrix_cell(tmp_path):
+    kinds = [("contig_end", excel.CONTIG_END_COLOUR), ("divergent", excel.DIVERGENT_COLOUR),
+             ("substitution", excel.MUTATION_COLOUR), ("disruption_stop", excel.DISRUPTION_COLOUR)]
+    # Every pair: a set of colours has no fixed order, so one pair could be right by chance.
+    for i, (weaker, _) in enumerate(kinds):
+        for stronger, colour in kinds[i + 1:]:
+            result = _mutated("g", _mutation("g", "ompK36", "D135DGD", "x", call_type=weaker),
+                              _mutation("g", "ompK36", "D135DGD", "x", call_type=stronger))
+            cell = _cumulative(tmp_path, result)["Mutations_matrix"]["E4"]
+            assert cell.fill.fgColor.rgb.endswith(colour), (weaker, stronger)
+
+
+# ---- B99: struck through, as the legend of the sheet says ----------------------------------------
+def test_a_contig_end_cell_of_the_mutation_matrix_is_struck_through(tmp_path):
+    result = _mutated("g", _mutation("g", "mgrB", "", NOT_ESTABLISHED, call_type="contig_end"),
+                      _mutation("g", "gyrA", "S83I", "quinolone resistance"))
+    ws = _cumulative(tmp_path, result)["Mutations_matrix"]
+    cells = {ws.cell(row=3, column=c).value: ws.cell(row=4, column=c) for c in (5, 6)}
+    assert "grey and struck through" in ws["A2"].value
+    assert cells["mgrB"].font.strike and not cells["gyrA"].font.strike
+
+
+# ---- B163: where a weak hit of another catalogue is, and why it is weak ----------------------------
+def test_the_rule_says_where_a_weak_hit_of_another_catalogue_is(tmp_path):
+    result = _result("g")
+    result.hits.append(_hit("g", "ncbi", "blaNDM-1", start=70000, end=70813, identity=82.0))
+    wb = _genome(tmp_path, result)
+    summary = _summary(wb)
+    lists = [excel.TO_CHECK_TITLE, excel.OTHER_TITLE]
+    assert not any("blaNDM-1" in summary[f"{title} (names)"] for title in lists)
+    for settings in (core.Settings(), core.Settings(gene_identity=95.0)):
+        assert "AMR_to_check sheet" in calls.rule_text(settings.bar())
+    assert "AMR_to_check" not in calls.rule_text(core.Settings(count_other=True).bar())
+    row = {r["Gene"]: r for r in _table(wb["AMR_to_check"])}["blaNDM-1"]
+    assert row["Confident call"] == (f"{calls.NOT_COUNTED}; 82% identity: a related gene, "
+                                     "not necessarily this one")
+
+
+# ---- B164: the remedy for missing typing data is one HYDRA-Win has -----------------------------------
+ADVICE = "open Databases… and use Retry download or Import from folder"
+
+
+@pytest.mark.parametrize("engine, shown", [
+    ("cap reference data missing; run 'hydra db download hinfluenzae'",
+     f"cap reference data missing; {ADVICE}"),
+    ("MLST data missing; run 'hydra db download typing-hinfluenzae', or install Hydra's pubmlst "
+     "database so the loci are typed once",
+     f"MLST data missing; {ADVICE}, or install Hydra's pubmlst database so the loci are typed once"),
+    ("the Ridom spa repeat and type files are not installed; run the saureus fetch step",
+     f"the Ridom spa repeat and type files are not installed; {ADVICE}"),
+    (r"the S. aureus marker panel is not installed at C:\Users\Jo (lab)\db\markers.fna; run the "
+     "saureus fetch step", f"the S. aureus marker panel is not installed; {ADVICE}"),
+    ("ecoli typing: the ShigEiFinder set is not installed (/home/x/db/ecoli/genes.fasta); run the "
+     "module's fetch() or 'hydra db download typing-ecoli'",
+     f"ecoli typing: the ShigEiFinder set is not installed; {ADVICE}"),
+    ("the CDC target set is not installed under D:/db/sagalactiae, so the islands are detected but "
+     "not named; run the module's fetch() first",
+     f"the CDC target set is not installed, so the islands are detected but not named; {ADVICE}"),
+    ("Install the pubmlst database (hydra db download pubmlst) so the seven loci are typed once",
+     f"Install the pubmlst database ({ADVICE}) so the seven loci are typed once"),
+    ("Staphylococcus aureus typing skipped: its database is not installed. Install it with:  "
+     "hydra db download typing-saureus", "Staphylococcus aureus typing skipped: its database is "
+     f"not installed. To install it, {ADVICE}"),
+    ("spa types are read at contig_1/2; run lengths are kept",
+     "spa types are read at contig_1/2; run lengths are kept"), ("", "")])
+def test_the_advice_of_the_engine_becomes_the_apps(engine, shown):
+    assert excel.app_advice(engine) == shown
+
+
+def test_no_sheet_names_a_command_hydra_win_has_not_got(tmp_path):
+    result = _typed("SA1", "Staphylococcus aureus", "saureus", spa="not determined")
+    result.typing[0].note = "the spa files are not installed; run the saureus fetch step"
+    result.warnings = ["Staphylococcus aureus typing skipped: its database is not installed. "
+                       "Install it with:  hydra db download typing-saureus"]
+    genome, cumulative = _genome(tmp_path, result), _cumulative(tmp_path, result, _result("g2"))
+    assert ADVICE in _summary(genome)["Warnings"]
+    assert ADVICE in _table(cumulative["Summary"])[0]["Warnings"]
+    typing = _table(genome["Typing"], header_row=excel.TYPING_HEADER_ROW)[-1]
+    assert typing["Caveats, limits and what could not be determined"].endswith(ADVICE)
+    [note] = [c.comment.text for row in cumulative["Typing_matrix"].iter_rows() for c in row
+              if c.comment]
+    assert note.endswith(ADVICE)
+
+
+# ---- B170: long drug classes and replicon names above the matrices --------------------------------------
+def test_a_long_drug_class_is_shown_in_full(tmp_path):
+    result, plain = _result("g1"), _result("g2")
+    ws = _cumulative(tmp_path, plain)["AMR_matrix"]
+    assert ws.row_dimensions[1].height == ws.row_dimensions[2].height == 110       # as before
+    classes = {"erm(B)": "LINCOSAMIDE/MACROLIDE/STREPTOGRAMIN",
+               "cfr": "LINCOSAMIDE/OXAZOLIDINONE/PHENICOL/PLEUROMUTILIN/STREPTOGRAMIN"}
+    for start, (gene, drug_class) in enumerate(classes.items(), start=60):
+        result.hits.append(_hit("g1", "protein", gene, start=start * 1000, end=start * 1000 + 700,
+                                method="EXACTX", drug_class=drug_class))
+    ws = _cumulative(tmp_path, result, plain)["AMR_matrix"]
+    header = {c.value: c.column_letter for c in ws[2]}
+    height = ws.row_dimensions[1].height
+    assert 110 < height <= 200                       # a frozen row must leave room for the data
+    for gene, drug_class in classes.items():
+        cell = ws[f"{header[gene]}1"]
+        assert cell.value == drug_class and cell.alignment.text_rotation == 90
+        lines = -(-6.5 * len(drug_class) // height)
+        assert cell.alignment.wrap_text
+        assert ws.column_dimensions[header[gene]].width >= 2.7 * lines
+    assert ws.column_dimensions[header["blaSHV-11"]].width == 5.5
+
+
+# ---- B168: which folder an assembly came from ----------------------------------------------------------------
+def test_both_workbooks_give_the_full_path_of_each_assembly(tmp_path):
+    results = []
+    for name in ("S1", "S10"):
+        result = _result(name)
+        result.inputs = [str(tmp_path / name / "contigs.fasta")]
+        results.append(result)
+        assert _summary(_genome(tmp_path, result))["Input file"] == result.inputs[0]
+    rows = _table(_cumulative(tmp_path, *results)["Summary"])
+    assert {r["Assembly"]: r["Input file"] for r in rows} == {r.sample: r.inputs[0]
+                                                              for r in results}
