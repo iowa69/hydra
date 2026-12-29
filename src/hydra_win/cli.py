@@ -86,7 +86,15 @@ def _arm_hang_dump(log_path: Path | None) -> None:
         return
     import faulthandler  # noqa: PLC0415
 
-    handle = open(Path(f"{log_path}.stacks.txt"), "w", encoding="utf-8")  # noqa: SIM115
+    stacks = Path(f"{log_path}.stacks.txt")
+    try:
+        handle = open(stacks, "w", encoding="utf-8")  # noqa: SIM115
+    except OSError as exc:
+        # Where the log cannot be written either, setup_logging has said so.
+        if any(isinstance(handler, logging.FileHandler) for handler in LOG.handlers):
+            LOG.warning("cannot write the file %s (%s); continuing without it", stacks,
+                        exc.strerror or exc)
+        return
     faulthandler.dump_traceback_later(float(seconds), repeat=True, file=handle)
 
 
