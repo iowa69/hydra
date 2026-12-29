@@ -4,10 +4,10 @@ and two copies that analyse one file into one results folder."""
 from __future__ import annotations
 
 import builtins
-import faulthandler
 import io
 import logging
 import os
+import threading
 
 import pytest
 from openpyxl import load_workbook
@@ -25,14 +25,20 @@ run = test_run_reports.run                         # core.analyse without them
 # --------------------------------------------- --log with HYDRA_WIN_HANG_DUMP set
 @pytest.fixture
 def armed(monkeypatch):
-    """The files the periodic stack dump was started with."""
-    files = []
-    monkeypatch.setattr(faulthandler, "dump_traceback_later",
-                        lambda seconds, repeat, file: files.append(file))
+    """The watchdog threads the periodic stack dump started, never run here.
+
+    The dump is a plain Python thread: faulthandler's own timer walks frames
+    without the GIL and crashed the run it was watching (tests/test_hang_dump.py).
+    """
+    started = []
+
+    class Recorded(threading.Thread):
+        def start(self):
+            started.append(self)
+
+    monkeypatch.setattr(threading, "Thread", Recorded)
     monkeypatch.setenv("HYDRA_WIN_HANG_DUMP", "300")
-    yield files
-    for handle in files:
-        handle.close()
+    yield started
 
 
 def test_a_log_that_cannot_be_written_is_said_in_one_line_and_does_not_end_the_command(
@@ -63,7 +69,8 @@ def test_only_the_stacks_cannot_be_written_and_the_log_says_so(armed, tmp_path):
 
 def test_the_stacks_still_go_beside_a_log_that_can_be_written(armed, tmp_path):
     assert cli.main(["--version", "--log", str(tmp_path / "run.log")]) == 0
-    assert [handle.name for handle in armed] == [str(tmp_path / "run.log.stacks.txt")]
+    assert (tmp_path / "run.log.stacks.txt").exists()
+    assert [thread.name for thread in armed] == ["hang-dump"]
 
 
 # ------------------------------------------------------------- a pipe as a genome

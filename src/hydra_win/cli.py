@@ -80,22 +80,48 @@ def _arm_hang_dump(log_path: Path | None) -> None:
     """With HYDRA_WIN_HANG_DUMP=SECONDS, write every thread's stack periodically.
 
     A diagnostic for headless runs that stall: the stacks land next to the log.
+
+    Not faulthandler.dump_traceback_later: its watchdog walks the frames without
+    holding the GIL, so it reads frames the main thread is replacing. Churning
+    through Python frames then kills the process - 0xC0000005 on Windows, SIGSEGV
+    here - and leaves the dump cut off mid-frame, so the diagnostic becomes the
+    fault. A Python thread holds the GIL while it formats, and the frames cannot
+    change underneath it.
     """
     seconds = os.environ.get("HYDRA_WIN_HANG_DUMP")
     if not seconds or log_path is None:
         return
-    import faulthandler  # noqa: PLC0415
+
+    import threading  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    import traceback  # noqa: PLC0415
 
     stacks = Path(f"{log_path}.stacks.txt")
+    partial = Path(f"{log_path}.stacks.part")
     try:
-        handle = open(stacks, "w", encoding="utf-8")  # noqa: SIM115
+        stacks.write_text("", encoding="utf-8")
     except OSError as exc:
         # Where the log cannot be written either, setup_logging has said so.
         if any(isinstance(handler, logging.FileHandler) for handler in LOG.handlers):
             LOG.warning("cannot write the file %s (%s); continuing without it", stacks,
                         exc.strerror or exc)
         return
-    faulthandler.dump_traceback_later(float(seconds), repeat=True, file=handle)
+
+    def dump() -> None:
+        while True:
+            time.sleep(float(seconds))
+            lines = [f"Stalled for {seconds}s or more!"]
+            for ident, frame in sys._current_frames().items():
+                lines.append(f"\nThread 0x{ident:08x} (most recent call last):")
+                lines += [line.rstrip() for line in traceback.format_stack(frame)]
+            try:
+                # Written whole, then moved into place: ci.py reads it while it runs.
+                partial.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                os.replace(partial, stacks)
+            except OSError:
+                return
+
+    threading.Thread(target=dump, name="hang-dump", daemon=True).start()
 
 
 def _setting(parse):
