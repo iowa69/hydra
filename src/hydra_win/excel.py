@@ -28,6 +28,7 @@ from hydra_amr.typing.organisms import _hinf_nmen_common as capsule_wording
 from hydra_amr.typing.organisms import registry as organisms
 
 from . import calls as confidence
+from . import reserve
 from .calls import tool_bar
 
 # ---------------------------------------------------------------- categories
@@ -840,6 +841,26 @@ def input_text(result: SampleResult) -> str:
     return "; ".join(str(Path(p).absolute()) for p in result.inputs)
 
 
+def counted_hits(result: SampleResult) -> list[Hit]:
+    """Every call the Summary counts, of every category.
+
+    The Reserve flags rest on these rather than on the raw hits, so a fragment of
+    a gene below the confident-call bar cannot raise one.
+    """
+    out = list(amr_rows(result)[0])
+    for cat in (STRESS, VIRULENCE, PLASMID):
+        out += category_rows(result, cat)[0]
+    out += [hit for hit in sort_hits(result.hits)
+            if hit.primary and category(hit) == MUTATION]
+    return out
+
+
+#: The fill for each level of a Reserve flag. Both colours are the workbook's
+#: own: the one it already uses for something missing, and the one for a call
+#: that needs a second look.
+FLAG_FILLS = {reserve.FLAG: MISSING_FILL, reserve.CHECK: CHECK_FILL}
+
+
 def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> None:
     ws.cell(row=1, column=1, value=f"HYDRA-Win report: {result.sample}").font = TITLE_FONT
     row = 3
@@ -847,6 +868,13 @@ def write_genome_summary(ws: Worksheet, result: SampleResult, info: RunInfo) -> 
         row = _section(ws, row, "Analyses NOT performed (database not installed)")
         for name, impact in info.missing_analyses.items():
             row = _kv(ws, row, name, impact, colour=MISSING_FILL)
+        row += 1
+    # Before anything else: the antibiotics this genome's markers bear on.
+    fired = reserve.fired(result, counted_hits(result))
+    if fired:
+        row = _section(ws, row, "Reserve alerts")
+        for flag in fired:
+            row = _kv(ws, row, flag.agent, flag.why, colour=FLAG_FILLS.get(flag.level))
         row += 1
     row = _section(ws, row, "Identification")
     row = _kv(ws, row, "Assembly", result.sample)
