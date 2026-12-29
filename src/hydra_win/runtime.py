@@ -262,8 +262,8 @@ def _names_there(source: Path, target: Path, skip: tuple[str, ...] = ()) -> bool
         if folder == str(source):
             folders[:] = [name for name in folders if name not in skip]
         try:
-            if files and not set(files).issubset(
-                    os.listdir(target / os.path.relpath(folder, source))):
+            there = os.listdir(target / os.path.relpath(folder, source)) if files else []
+            if not set(map(os.path.normcase, files)).issubset(map(os.path.normcase, there)):
                 return False
         except (FileNotFoundError, NotADirectoryError):
             return False

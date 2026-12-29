@@ -271,6 +271,15 @@ def test_a_lost_file_waits_for_another_copy_of_the_app(app, caplog, busy):
     assert lost.exists()
 
 
+def test_file_names_are_compared_as_the_system_does(app, monkeypatch):
+    bundled, home = app
+    make_db(bundled, "new", NEW)
+    runtime.prepare()
+    (home / FILES[0]).rename((home / FILES[0]).with_name("META.TSV"))
+    monkeypatch.setattr(runtime.os.path, "normcase", lambda name: os.fspath(name).lower())
+    assert_not_copied_again(monkeypatch)                    # as on Windows
+
+
 # ------------------------------------------------------- a disk too full for an upgrade
 #: What copytree() makes of a full disk on Linux, and on Windows; and a folder that
 #: could not even be created.
